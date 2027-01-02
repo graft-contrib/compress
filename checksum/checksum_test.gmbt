@@ -1,0 +1,250 @@
+///|
+fn make_xxh_sanity_buffer(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  let mut byte_gen = 0x9E3779B1UL
+  for i in 0..<len {
+    out[i] = (byte_gen >> 56).to_byte()
+    byte_gen = byte_gen * 0x9E3779B185EBCA8DUL
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "crc32 and crc32c official vectors, streaming, and combine" {
+  assert_eq(@checksum.crc32(b"" [:]), 0x00000000U)
+  assert_eq(@checksum.crc32(b"123456789" [:]), 0xCBF43926U)
+  assert_eq(@checksum.crc32c(b"" [:]), 0x00000000U)
+  assert_eq(@checksum.crc32c(b"123456789" [:]), 0xE3069283U)
+
+  let buf = make_xxh_sanity_buffer(16384)
+  let full32 = @checksum.crc32(buf[:])
+  let full32c = @checksum.crc32c(buf[:])
+
+  let h32 = @checksum.Crc32::new()
+  let h32c = @checksum.Crc32c::new()
+  let mut pos = 0
+  let mut step = 1
+  while pos < buf.length() {
+    let end = if pos + step < buf.length() { pos + step } else { buf.length() }
+    h32.update(buf[pos:end])
+    h32c.update(buf[pos:end])
+    pos = end
+    step = (step * 7 + 3) % 37 + 1
+  }
+  assert_eq(h32.value(), full32)
+  assert_eq(h32c.value(), full32c)
+
+  assert_eq(@checksum.crc32_combine(full32, 0U, 0L), full32)
+  assert_eq(@checksum.crc32c_combine(full32c, 0U, 0L), full32c)
+  for split in [0, 1, 7, 8, 9, 127, 5552, 8192, 16383, 16384] {
+    let c1 = @checksum.crc32(buf[:split])
+    let c2 = @checksum.crc32(buf[split:])
+    let len2 = (buf.length() - split).to_int64()
+    assert_eq(@checksum.crc32_combine(c1, c2, len2), full32)
+    let k1 = @checksum.crc32c(buf[:split])
+    let k2 = @checksum.crc32c(buf[split:])
+    assert_eq(@checksum.crc32c_combine(k1, k2, len2), full32c)
+  }
+
+  let fixed = FixedArray::makei(buf.length(), fn(i) { buf[i] })
+  h32.reset()
+  h32.update_fixed(fixed, 0, fixed.length())
+  assert_eq(h32.value(), full32)
+
+  // Valid sub-slices and empty boundary slices for both Crc32 and Crc32c
+  h32.reset()
+  h32.update_fixed(fixed, 17, 1500)
+  h32.update_fixed(fixed, fixed.length(), 0)
+  assert_eq(h32.value(), @checksum.crc32(buf[17:1517]))
+
+  h32c.reset()
+  h32c.update_fixed(fixed, 17, 1500)
+  h32c.update_fixed(fixed, fixed.length(), 0)
+  assert_eq(h32c.value(), @checksum.crc32c(buf[17:1517]))
+}
+
+///|
+test "panic crc32 update_fixed rejects negative start" {
+  let fixed : FixedArray[Byte] = [b'\x01', b'\x02', b'\x03', b'\x04']
+  let h = @checksum.Crc32::new()
+  h.update_fixed(fixed, -1, 2)
+}
+
+///|
+test "panic crc32 update_fixed rejects out-of-bounds length" {
+  let fixed : FixedArray[Byte] = [b'\x01', b'\x02', b'\x03', b'\x04']
+  let h = @checksum.Crc32::new()
+  h.update_fixed(fixed, 2, 3)
+}
+
+///|
+test "panic crc32c update_fixed rejects negative len" {
+  let fixed : FixedArray[Byte] = [b'\x01', b'\x02', b'\x03', b'\x04']
+  let h = @checksum.Crc32c::new()
+  h.update_fixed(fixed, 0, -1)
+}
+
+///|
+test "panic crc32c update_fixed rejects start past end" {
+  let fixed : FixedArray[Byte] = [b'\x01', b'\x02', b'\x03', b'\x04']
+  let h = @checksum.Crc32c::new()
+  h.update_fixed(fixed, 5, 0)
+}
+
+///|
+test "adler32 official vectors, NMAX boundary, streaming, and combine" {
+  assert_eq(@checksum.adler32(b"" [:]), 1U)
+  assert_eq(@checksum.adler32(b"123456789" [:]), 0x091E01DEU)
+  assert_eq(@checksum.adler32(b"Wikipedia" [:]), 0x11E60398U)
+
+  let buf = make_xxh_sanity_buffer(16384)
+  let full = @checksum.adler32(buf[:])
+  let h = @checksum.Adler32::new()
+  for split in [0, 1, 7, 5551, 5552, 5553, 11104, 16383, 16384] {
+    h.reset()
+    h.update(buf[:split])
+    h.update(buf[split:])
+    assert_eq(h.value(), full)
+    let a1 = @checksum.adler32(buf[:split])
+    let a2 = @checksum.adler32(buf[split:])
+    let len2 = (buf.length() - split).to_int64()
+    assert_eq(@checksum.adler32_combine(a1, a2, len2), full)
+  }
+}
+
+///|
+test "xxh32 and xxh64 official Yann Collet sanity vectors and streaming" {
+  let prime32 = 0x9E3779B1U
+  let seed64 = 0x9E3779B1UL
+  let buf = make_xxh_sanity_buffer(2243)
+
+  assert_eq(@checksum.xxh32(b"" [:], seed=0U), 0x02CC5D05U)
+  assert_eq(@checksum.xxh32(b"" [:], seed=prime32), 0x36B78AE7U)
+  assert_eq(@checksum.xxh32(buf[:1], seed=0U), 0xCF65B03EU)
+  assert_eq(@checksum.xxh32(buf[:1], seed=prime32), 0xB4545AA4U)
+  assert_eq(@checksum.xxh32(buf[:14], seed=0U), 0x1208E7E2U)
+  assert_eq(@checksum.xxh32(buf[:14], seed=prime32), 0x6AF1D1FEU)
+  assert_eq(@checksum.xxh32(buf[:222], seed=0U), 0x5BD11DBDU)
+  assert_eq(@checksum.xxh32(buf[:222], seed=prime32), 0x58803C5FU)
+
+  assert_eq(@checksum.xxh64(b"" [:], seed=0UL), 0xEF46DB3751D8E999UL)
+  assert_eq(@checksum.xxh64(b"" [:], seed=seed64), 0xAC75FDA2929B17EFUL)
+  assert_eq(@checksum.xxh64(buf[:1], seed=0UL), 0xE934A84ADB052768UL)
+  assert_eq(@checksum.xxh64(buf[:1], seed=seed64), 0x5014607643A9B4C3UL)
+  assert_eq(@checksum.xxh64(buf[:14], seed=0UL), 0x8282DCC4994E35C8UL)
+  assert_eq(@checksum.xxh64(buf[:14], seed=seed64), 0xC3BD6BF63DEB6DF0UL)
+  assert_eq(@checksum.xxh64(buf[:222], seed=0UL), 0xB641AE8CB691C174UL)
+  assert_eq(@checksum.xxh64(buf[:222], seed=seed64), 0x20CB8AB7AE10C14AUL)
+  assert_eq(@checksum.xxh64_hex(b"" [:]), "ef46db3751d8e999")
+
+  for len in [0, 1, 3, 4, 15, 16, 17, 31, 32, 33, 101, 222, 2243] {
+    let s32 = @checksum.Xxh32::new(seed=prime32)
+    let s64 = @checksum.Xxh64::new(seed=seed64)
+    let mut pos = 0
+    while pos < len {
+      let step = if pos % 2 == 0 { 5 } else { 19 }
+      let end = if pos + step < len { pos + step } else { len }
+      s32.update(buf[pos:end])
+      s64.update(buf[pos:end])
+      pos = end
+    }
+    assert_eq(s32.value(), @checksum.xxh32(buf[:len], seed=prime32))
+    assert_eq(s64.value(), @checksum.xxh64(buf[:len], seed=seed64))
+  }
+}
+
+///|
+test "xxh3_64 matches libxxhash across all 6 length regimes" {
+  let buf = make_xxh_sanity_buffer(4096)
+  let seed = 0x9E3779B185EBCA8DUL
+  let vectors : Array[#(len : Int32, exp0 : UInt64, exps : UInt64)] = [
+    #(len = 0, exp0 = 0x2D06800538D394C2UL, exps = 0xA8A6B918B2F0364AUL),
+    #(len = 1, exp0 = 0xC44BDFF4074EECDBUL, exps = 0x032BE332DD766EF8UL),
+    #(len = 2, exp0 = 0x7A9978044CB8A8BBUL, exps = 0x764B35C90519AD88UL),
+    #(len = 3, exp0 = 0x54247382A8D6B94DUL, exps = 0x634B8990B4976373UL),
+    #(len = 4, exp0 = 0xE5DC74BC51848A51UL, exps = 0xAA2E7ECCB0C8F747UL),
+    #(len = 7, exp0 = 0x9941E0007F555E50UL, exps = 0x75BDAB43463F0151UL),
+    #(len = 8, exp0 = 0x24CCC9ACAA9F65E4UL, exps = 0x8F973410999B8F6BUL),
+    #(len = 9, exp0 = 0x14D5001C15DD3F2BUL, exps = 0xB3AE7333D9013F60UL),
+    #(len = 14, exp0 = 0x1AC0BBDA2B9FCF03UL, exps = 0xA7F68521581B173FUL),
+    #(len = 16, exp0 = 0x981B17D36C7498C9UL, exps = 0x663F29333B4DB6B1UL),
+    #(len = 17, exp0 = 0x796F5ACD3A60F862UL, exps = 0xF3EC5067F4306DB3UL),
+    #(len = 32, exp0 = 0x9FEADDBDBF57EED3UL, exps = 0x2199FAB1534893D9UL),
+    #(len = 64, exp0 = 0x9CB48487720EC49DUL, exps = 0x4FE8895DB9B8C077UL),
+    #(len = 128, exp0 = 0xFCFF24126754D861UL, exps = 0x73FDE75280646649UL),
+    #(len = 129, exp0 = 0x98F1B0A679A2CA29UL, exps = 0x21FFFDBCA099C844UL),
+    #(len = 222, exp0 = 0xB9163B558664D356UL, exps = 0xCD627E7CA214EBFDUL),
+    #(len = 240, exp0 = 0x81C3C2B67F568CCFUL, exps = 0xCC0F58C27EF3D8EEUL),
+    #(len = 241, exp0 = 0xC5A639ECD2030E5EUL, exps = 0xDDA9B0A161D4829AUL),
+    #(len = 512, exp0 = 0x617E49599013CB6BUL, exps = 0x3CE457DE14C27708UL),
+    #(len = 1024, exp0 = 0xDD85C9B5C1109C5CUL, exps = 0xEF368A8A2EBABAEFUL),
+    #(len = 1025, exp0 = 0xD870C0FA13211C6AUL, exps = 0x96792BCF9AF88519UL),
+    #(len = 2243, exp0 = 0xFDD97DDF7A83E7A9UL, exps = 0xA2115D49B6729AEDUL),
+    #(len = 4096, exp0 = 0xE91206429D1F48F9UL, exps = 0x2A3BBB20A5439DCDUL),
+  ]
+  for entry in vectors {
+    let #(len~, exp0~, exps~) = entry
+    assert_eq(@checksum.xxh3_64(buf[:len], seed=0UL), exp0)
+    assert_eq(@checksum.xxh3_64(buf[:len], seed~), exps)
+  }
+  assert_eq(@checksum.xxh3_64_hex(b"" [:]), "2d06800538d394c2")
+
+  let arr = Array::from_iter(buf.iter())
+  let c32 = @checksum.Crc32::new()
+  c32.update_array(arr, 17, 1500)
+  assert_eq(c32.value(), @checksum.crc32(buf[17:1517]))
+  let ad = @checksum.Adler32::new()
+  ad.update_array(arr, 17, 1500)
+  assert_eq(ad.value(), @checksum.adler32(buf[17:1517]))
+  let x32 = @checksum.Xxh32::new(seed=0x1234U)
+  x32.update_array(arr, 17, 1500)
+  assert_eq(x32.value(), @checksum.xxh32(buf[17:1517], seed=0x1234U))
+  let x64 = @checksum.Xxh64::new(seed~)
+  x64.update_array(arr, 17, 1500)
+  assert_eq(x64.value(), @checksum.xxh64(buf[17:1517], seed~))
+  assert_eq(
+    @checksum.xxh64_array(arr, 17, 1500, seed~),
+    @checksum.xxh64(buf[17:1517], seed~),
+  )
+
+  assert_eq(@checksum.crc32c_local(b"" [:]), 0x00000000U)
+  assert_eq(@checksum.crc32c_local(b"123456789" [:]), 0xE3069283U)
+  assert_eq(@checksum.crc32c_local(buf[:]), @checksum.crc32c(buf[:]))
+
+  for len in [
+    0,
+    1,
+    16,
+    17,
+    64,
+    128,
+    129,
+    240,
+    241,
+    255,
+    256,
+    257,
+    1024,
+    1025,
+    2243,
+    4096,
+  ] {
+    for chunk in [1, 3, 7, 16, 63, 64, 65, 128, 240, 255, 256, 257, 1024] {
+      let s0 = @checksum.Xxh3::new(seed=0UL)
+      let ss = @checksum.Xxh3::new(seed~)
+      let mut pos = 0
+      while pos < len {
+        let end = if pos + chunk < len { pos + chunk } else { len }
+        s0.update(buf[pos:end])
+        ss.update(buf[pos:end])
+        pos = end
+        if pos == len / 2 {
+          assert_eq(s0.value(), @checksum.xxh3_64(buf[:pos], seed=0UL))
+          assert_eq(ss.value(), @checksum.xxh3_64(buf[:pos], seed~))
+        }
+      }
+      assert_eq(s0.value(), @checksum.xxh3_64(buf[:len], seed=0UL))
+      assert_eq(ss.value(), @checksum.xxh3_64(buf[:len], seed~))
+    }
+  }
+}

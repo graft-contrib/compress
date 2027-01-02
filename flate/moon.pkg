@@ -1,0 +1,12 @@
+import {
+  "graft-contrib/compress",
+  "moonbitlang/core/compress/flate" @core_flate,
+}
+
+pkgtype(kind: "library")
+
+warnings = "-alert_experimental"
+
+options(
+  "allow-experimental-packages": true,
+)

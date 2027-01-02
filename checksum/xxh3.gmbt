@@ -1,0 +1,592 @@
+///|
+// Official Yann Collet XXH3 default secret (192 bytes, BSD-2-Clause), expanded
+// at compile time into 24 UInt64 constants + match dispatch (zero heap globals).
+const Xxh3DefaultSecret = @cgen.xxh3_secret! {
+  0xBE4BA423396CFEB8UL, 0x1CAD21F72C81017CUL, 0xDB979083E96DD4DEUL, 0x1F67B3B7A4A44072UL,
+  0x78E5C0CC4EE679CBUL, 0x2172FFCC7DD05A82UL, 0x8E2443F7744608B8UL, 0x4C263A81E69035E0UL,
+  0xCB00C391BB52283CUL, 0xA32E531B8B65D088UL, 0x4EF90DA297486471UL, 0xD8ACDEA946EF1938UL,
+  0x3F349CE33F76FAA8UL, 0x1D4F0BC7C7BBDCF9UL, 0x3159B4CD4BE0518AUL, 0x647378D9C97E9FC8UL,
+  0xC3EBD33483ACC5EAUL, 0xEB6313FAFFA081C5UL, 0x49DAF0B751DD0D17UL, 0x9E68D429265516D3UL,
+  0xFCA1477D58BE162BUL, 0xCE31D07AD1B8F88FUL, 0x280416958F3ACB45UL, 0x7E404BBBCAFBD7AFUL
+}
+
+///|
+const XXH3_PRIME_MX1 : UInt64 = 0x165667919E3779F9UL
+
+///|
+const XXH3_PRIME_MX2 : UInt64 = 0x9FB21C651E98DF25UL
+
+///|
+const XXH3_MIDSIZE_MAX : Int32 = 240
+
+///|
+const XXH3_SECRET_DEFAULT_SIZE : Int32 = 192
+
+///|
+const XXH3_STRIPE_LEN : Int32 = 64
+
+///|
+const XXH3_INTERNALBUFFER_SIZE : Int32 = 256
+
+///|
+const XXH3_INTERNALBUFFER_STRIPES : Int32 = 4
+
+///|
+const XXH3_SECRET_CONSUME_RATE : Int32 = 8
+
+///|
+const XXH3_NB_STRIPES_PER_BLOCK : Int32 = (XXH3_SECRET_DEFAULT_SIZE -
+  XXH3_STRIPE_LEN) /
+  XXH3_SECRET_CONSUME_RATE
+
+///|
+const XXH3_SECRET_LASTACC_START : Int32 = 7
+
+///|
+const XXH3_SECRET_MERGEACCS_START : Int32 = 11
+
+///|
+fn xxh3_secret_u64(off : Int32) -> UInt64 {
+  let wi = off >> 3
+  let sh = (off & 7) << 3
+  let lo = xxh3_secret_word(wi)
+  if sh == 0 {
+    lo
+  } else {
+    (lo >> sh) | (xxh3_secret_word(wi + 1) << (64 - sh))
+  }
+}
+
+///|
+fn xxh3_secret_u32(off : Int32) -> UInt32 {
+  xxh3_secret_u64(off).to_uint()
+}
+
+///|
+fn xxh3_write_default_secret(dst : FixedArray[Byte]) -> Unit {
+  for i in 0..<24 {
+    xxh3_write_le_u64_fix(dst, i * 8, xxh3_secret_word(i))
+  }
+}
+
+///|
+fn bswap64(x : UInt64) -> UInt64 {
+  ((x & 0x00000000000000FFUL) << 56) | ((x & 0x000000000000FF00UL) << 40) |
+    ((x & 0x0000000000FF0000UL) << 24) |
+    ((x & 0x00000000FF000000UL) << 8) |
+    ((x & 0x000000FF00000000UL) >> 8) |
+    ((x & 0x0000FF0000000000UL) >> 24) |
+    ((x & 0x00FF000000000000UL) >> 40) |
+    ((x & 0xFF00000000000000UL) >> 56)
+}
+
+///|
+fn bswap32(x : UInt32) -> UInt32 {
+  ((x & 0x000000FFU) << 24) | ((x & 0x0000FF00U) << 8) |
+    ((x & 0x00FF0000U) >> 8) |
+    ((x & 0xFF000000U) >> 24)
+}
+
+///|
+fn xxh3_read_le_u64_fix(sec : FixedArray[Byte], off : Int32) -> UInt64 {
+  read_le_u64_fixed(sec, off)
+}
+
+///|
+fn xxh3_write_le_u64_fix(
+  dst : FixedArray[Byte],
+  off : Int32,
+  v : UInt64,
+) -> Unit {
+  dst[off] = (v & 0xFFUL).to_byte()
+  dst[off + 1] = ((v >> 8) & 0xFFUL).to_byte()
+  dst[off + 2] = ((v >> 16) & 0xFFUL).to_byte()
+  dst[off + 3] = ((v >> 24) & 0xFFUL).to_byte()
+  dst[off + 4] = ((v >> 32) & 0xFFUL).to_byte()
+  dst[off + 5] = ((v >> 40) & 0xFFUL).to_byte()
+  dst[off + 6] = ((v >> 48) & 0xFFUL).to_byte()
+  dst[off + 7] = ((v >> 56) & 0xFFUL).to_byte()
+}
+
+///|
+/// Exact 64x64 -> 128-bit multiply folded via XOR (`lo ^ hi`).
+fn xxh3_mul128_fold64(lhs : UInt64, rhs : UInt64) -> UInt64 {
+  let lo_lhs = lhs & 0xFFFFFFFFUL
+  let hi_lhs = lhs >> 32
+  let lo_rhs = rhs & 0xFFFFFFFFUL
+  let hi_rhs = rhs >> 32
+  let lo_lo = lo_lhs * lo_rhs
+  let lo_hi = lo_lhs * hi_rhs
+  let hi_lo = hi_lhs * lo_rhs
+  let hi_hi = hi_lhs * hi_rhs
+  let cross = (lo_lo >> 32) + (lo_hi & 0xFFFFFFFFUL) + (hi_lo & 0xFFFFFFFFUL)
+  let lo = (cross << 32) | (lo_lo & 0xFFFFFFFFUL)
+  let hi = hi_hi + (lo_hi >> 32) + (hi_lo >> 32) + (cross >> 32)
+  lo ^ hi
+}
+
+///|
+fn xxh3_rrmxmx(h_in : UInt64, len : UInt64) -> UInt64 {
+  let mut h = h_in ^ rotl64(h_in, 49) ^ rotl64(h_in, 24)
+  h = h * XXH3_PRIME_MX2
+  h = h ^ ((h >> 35) + len)
+  h = h * XXH3_PRIME_MX2
+  h ^ (h >> 28)
+}
+
+///|
+fn xxh3_avalanche(h_in : UInt64) -> UInt64 {
+  let mut h = h_in ^ (h_in >> 37)
+  h = h * XXH3_PRIME_MX1
+  h ^ (h >> 32)
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh3_mix16b_gen(
+  data : B,
+  d_off : Int32,
+  s_off : Int32,
+  seed : UInt64,
+) -> UInt64 {
+  let lo = XxhReadable::read_u64(data, d_off)
+  let hi = XxhReadable::read_u64(data, d_off + 8)
+  let s0 = xxh3_secret_u64(s_off) + seed
+  let s1 = xxh3_secret_u64(s_off + 8) - seed
+  xxh3_mul128_fold64(lo ^ s0, hi ^ s1)
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh3_len_0to16_gen(
+  data : B,
+  len : Int32,
+  seed : UInt64,
+) -> UInt64 {
+  if len > 8 {
+    let bitflip1 = (xxh3_secret_u64(24) ^ xxh3_secret_u64(32)) + seed
+    let bitflip2 = (xxh3_secret_u64(40) ^ xxh3_secret_u64(48)) - seed
+    let input_lo = XxhReadable::read_u64(data, 0) ^ bitflip1
+    let input_hi = XxhReadable::read_u64(data, len - 8) ^ bitflip2
+    let acc = len.to_uint64() + bswap64(input_lo) + input_hi +
+      xxh3_mul128_fold64(input_lo, input_hi)
+    xxh3_avalanche(acc)
+  } else if len >= 4 {
+    let s = seed ^ (bswap32(seed.to_uint()).to_uint64() << 32)
+    let input1 = XxhReadable::read_u32(data, 0).to_uint64()
+    let input2 = XxhReadable::read_u32(data, len - 4).to_uint64()
+    let bitflip = (xxh3_secret_u64(8) ^ xxh3_secret_u64(16)) - s
+    let keyed : UInt64 = (input2 + (input1 << 32)) ^ bitflip
+    xxh3_rrmxmx(keyed, len.to_uint64())
+  } else if len > 0 {
+    let c1 = XxhReadable::read_byte(data, 0).to_uint()
+    let c2 = XxhReadable::read_byte(data, len >> 1).to_uint()
+    let c3 = XxhReadable::read_byte(data, len - 1).to_uint()
+    let combined : UInt32 = (c1 << 16) | (c2 << 24) | c3 |
+      (len.reinterpret_as_uint() << 8)
+    let bitflip = (xxh3_secret_u32(0) ^ xxh3_secret_u32(4)).to_uint64() + seed
+    let keyed = combined.to_uint64() ^ bitflip
+    xxh64_avalanche(keyed)
+  } else {
+    xxh64_avalanche(seed ^ xxh3_secret_u64(56) ^ xxh3_secret_u64(64))
+  }
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh3_len_17to128_gen(
+  data : B,
+  len : Int32,
+  seed : UInt64,
+) -> UInt64 {
+  let mut acc = len.to_uint64() * XXH64_PRIME1
+  if len > 32 {
+    if len > 64 {
+      if len > 96 {
+        acc += xxh3_mix16b_gen(data, 48, 96, seed)
+        acc += xxh3_mix16b_gen(data, len - 64, 112, seed)
+      }
+      acc += xxh3_mix16b_gen(data, 32, 64, seed)
+      acc += xxh3_mix16b_gen(data, len - 48, 80, seed)
+    }
+    acc += xxh3_mix16b_gen(data, 16, 32, seed)
+    acc += xxh3_mix16b_gen(data, len - 32, 48, seed)
+  }
+  acc += xxh3_mix16b_gen(data, 0, 0, seed)
+  acc += xxh3_mix16b_gen(data, len - 16, 16, seed)
+  xxh3_avalanche(acc)
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh3_len_129to240_gen(
+  data : B,
+  len : Int32,
+  seed : UInt64,
+) -> UInt64 {
+  let nb_rounds = len / 16
+  let mut acc = len.to_uint64() * XXH64_PRIME1
+  for i in 0..<8 {
+    acc += xxh3_mix16b_gen(data, 16 * i, 16 * i, seed)
+  }
+  acc = xxh3_avalanche(acc)
+  for i in 8..<nb_rounds {
+    acc += xxh3_mix16b_gen(data, 16 * i, 16 * (i - 8) + 3, seed)
+  }
+  acc += xxh3_mix16b_gen(data, len - 16, 136 - 17, seed)
+  xxh3_avalanche(acc)
+}
+
+///|
+fn xxh3_init_custom_secret(seed : UInt64) -> FixedArray[Byte] {
+  let custom = FixedArray::make(XXH3_SECRET_DEFAULT_SIZE, b'\x00')
+  let nb_rounds = XXH3_SECRET_DEFAULT_SIZE / 16
+  for i in 0..<nb_rounds {
+    let lo = xxh3_secret_u64(i * 16) + seed
+    let hi = xxh3_secret_u64(i * 16 + 8) - seed
+    xxh3_write_le_u64_fix(custom, i * 16, lo)
+    xxh3_write_le_u64_fix(custom, i * 16 + 8, hi)
+  }
+  custom
+}
+
+///|
+fn xxh3_scramble_acc(
+  acc : FixedArray[UInt64],
+  secret : FixedArray[Byte],
+  s_off : Int32,
+) -> Unit {
+  for i in 0..<8 {
+    let key64 = xxh3_read_le_u64_fix(secret, s_off + i * 8)
+    let mut a = acc[i]
+    a = a ^ (a >> 47)
+    a = a ^ key64
+    a = a * XXH32_PRIME1.to_uint64()
+    acc[i] = a
+  }
+}
+
+///|
+fn xxh3_mix2accs(
+  acc : FixedArray[UInt64],
+  a_off : Int32,
+  secret : FixedArray[Byte],
+  s_off : Int32,
+) -> UInt64 {
+  xxh3_mul128_fold64(
+    acc[a_off] ^ xxh3_read_le_u64_fix(secret, s_off),
+    acc[a_off + 1] ^ xxh3_read_le_u64_fix(secret, s_off + 8),
+  )
+}
+
+///|
+fn xxh3_init_acc() -> FixedArray[UInt64] {
+  [
+    XXH32_PRIME3.to_uint64(),
+    XXH64_PRIME1,
+    XXH64_PRIME2,
+    XXH64_PRIME3,
+    XXH64_PRIME4,
+    XXH32_PRIME2.to_uint64(),
+    XXH64_PRIME5,
+    XXH32_PRIME1.to_uint64(),
+  ]
+}
+
+///|
+/// Computes the official 64-bit XXH3 hash (`XXH3_64bits` / `XXH3_64bits_withSeed`).
+/// Zero module-level `let` heap globals; safe to call concurrently inside `braid` workers.
+pub fn xxh3_64(data : BytesView, seed~ : UInt64 = 0UL) -> UInt64 {
+  let len = data.length()
+  if len <= 16 {
+    xxh3_len_0to16_gen(data, len, seed)
+  } else if len <= 128 {
+    xxh3_len_17to128_gen(data, len, seed)
+  } else if len <= XXH3_MIDSIZE_MAX {
+    xxh3_len_129to240_gen(data, len, seed)
+  } else if seed == 0UL {
+    let sec = FixedArray::make(XXH3_SECRET_DEFAULT_SIZE, b'\x00')
+    xxh3_write_default_secret(sec)
+    hw_xxh3_hash_long(data, sec)
+  } else {
+    hw_xxh3_hash_long(data, xxh3_init_custom_secret(seed))
+  }
+}
+
+///|
+/// Computes the lowercase 16-char hexadecimal XXH3-64 digest of `data`.
+pub fn xxh3_64_hex(data : BytesView, seed~ : UInt64 = 0UL) -> String {
+  format_hex_u64(xxh3_64(data, seed~))
+}
+
+///|
+/// Streaming 64-bit XXH3 hasher matching Yann Collet `XXH3_64bits_*`.
+/// Zero module-level `let` heap globals; safe to use inside `braid` workers.
+struct Xxh3 {
+  acc : FixedArray[UInt64]
+  secret : FixedArray[Byte]
+  buf : FixedArray[Byte]
+  mut buffered_size : Int32
+  mut nb_stripes_so_far : Int32
+  mut total_len : Int64
+  mut seed : UInt64
+}
+
+///|
+pub fn Xxh3::new(seed~ : UInt64 = 0UL) -> Xxh3 {
+  let secret = if seed == 0UL {
+    let s = FixedArray::make(XXH3_SECRET_DEFAULT_SIZE, b'\x00')
+    xxh3_write_default_secret(s)
+    s
+  } else {
+    xxh3_init_custom_secret(seed)
+  }
+  {
+    acc: xxh3_init_acc(),
+    secret,
+    buf: FixedArray::make(XXH3_INTERNALBUFFER_SIZE, b'\x00'),
+    buffered_size: 0,
+    nb_stripes_so_far: 0,
+    total_len: 0L,
+    seed,
+  }
+}
+
+///|
+pub fn Xxh3::reset(self : Xxh3, seed~ : UInt64 = 0UL) -> Unit {
+  let init_acc = xxh3_init_acc()
+  for i in 0..<8 {
+    self.acc[i] = init_acc[i]
+  }
+  if seed == 0UL {
+    xxh3_write_default_secret(self.secret)
+  } else {
+    let custom = xxh3_init_custom_secret(seed)
+    for i in 0..<XXH3_SECRET_DEFAULT_SIZE {
+      self.secret[i] = custom[i]
+    }
+  }
+  self.buffered_size = 0
+  self.nb_stripes_so_far = 0
+  self.total_len = 0L
+  self.seed = seed
+}
+
+///|
+priv trait Xxh3StripeSource {
+  accum_512(Self, FixedArray[UInt64], Int32, FixedArray[Byte], Int32) -> Unit
+}
+
+///|
+impl Xxh3StripeSource for FixedArray[Byte] with accum_512(
+  self,
+  acc,
+  d_off,
+  secret,
+  s_off,
+) {
+  hw_xxh3_accumulate_512_fixed(acc, self, d_off, secret, s_off)
+}
+
+///|
+impl Xxh3StripeSource for BytesView with accum_512(
+  self,
+  acc,
+  d_off,
+  secret,
+  s_off,
+) {
+  hw_xxh3_accumulate_512_view(acc, self, d_off, secret, s_off)
+}
+
+///|
+#graft.monomorph
+fn[S : Xxh3StripeSource] xxh3_consume_stripes(
+  acc : FixedArray[UInt64],
+  nb_stripes_so_far : Int32,
+  secret : FixedArray[Byte],
+  data : S,
+  start_off : Int32,
+  nb_stripes : Int32,
+) -> Int32 {
+  let mut cur = nb_stripes_so_far
+  let mut off = start_off
+  let mut rem = nb_stripes
+  if cur + rem >= XXH3_NB_STRIPES_PER_BLOCK {
+    let nb_to_end = XXH3_NB_STRIPES_PER_BLOCK - cur
+    for s in 0..<nb_to_end {
+      Xxh3StripeSource::accum_512(
+        data,
+        acc,
+        off + s * XXH3_STRIPE_LEN,
+        secret,
+        (cur + s) * XXH3_SECRET_CONSUME_RATE,
+      )
+    }
+    xxh3_scramble_acc(acc, secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+    off += nb_to_end * XXH3_STRIPE_LEN
+    rem -= nb_to_end
+    cur = 0
+    while rem >= XXH3_NB_STRIPES_PER_BLOCK {
+      for s in 0..<XXH3_NB_STRIPES_PER_BLOCK {
+        Xxh3StripeSource::accum_512(
+          data,
+          acc,
+          off + s * XXH3_STRIPE_LEN,
+          secret,
+          s * XXH3_SECRET_CONSUME_RATE,
+        )
+      }
+      xxh3_scramble_acc(acc, secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+      off += XXH3_NB_STRIPES_PER_BLOCK * XXH3_STRIPE_LEN
+      rem -= XXH3_NB_STRIPES_PER_BLOCK
+    }
+  }
+  for s in 0..<rem {
+    Xxh3StripeSource::accum_512(
+      data,
+      acc,
+      off + s * XXH3_STRIPE_LEN,
+      secret,
+      (cur + s) * XXH3_SECRET_CONSUME_RATE,
+    )
+  }
+  cur + rem
+}
+
+///|
+pub fn Xxh3::update(self : Xxh3, data : BytesView) -> Unit {
+  let len = data.length()
+  if len <= 0 {
+    return
+  }
+  self.total_len += len.to_int64()
+  if self.buffered_size + len <= XXH3_INTERNALBUFFER_SIZE {
+    for i in 0..<len {
+      self.buf[self.buffered_size + i] = data[i]
+    }
+    self.buffered_size += len
+    return
+  }
+  let mut pos = 0
+  if self.buffered_size > 0 {
+    let load_size = XXH3_INTERNALBUFFER_SIZE - self.buffered_size
+    for i in 0..<load_size {
+      self.buf[self.buffered_size + i] = data[i]
+    }
+    pos = load_size
+    self.nb_stripes_so_far = xxh3_consume_stripes(
+      self.acc,
+      self.nb_stripes_so_far,
+      self.secret,
+      self.buf,
+      0,
+      XXH3_INTERNALBUFFER_STRIPES,
+    )
+    self.buffered_size = 0
+  }
+  if pos + XXH3_STRIPE_LEN < len {
+    let nb_stripes = (len - 1 - pos) / XXH3_STRIPE_LEN
+    if nb_stripes > 0 {
+      self.nb_stripes_so_far = xxh3_consume_stripes(
+        self.acc,
+        self.nb_stripes_so_far,
+        self.secret,
+        data,
+        pos,
+        nb_stripes,
+      )
+      pos += nb_stripes * XXH3_STRIPE_LEN
+      for i in 0..<XXH3_STRIPE_LEN {
+        self.buf[XXH3_INTERNALBUFFER_SIZE - XXH3_STRIPE_LEN + i] = data[pos -
+          XXH3_STRIPE_LEN +
+          i]
+      }
+    }
+  }
+  let rem = len - pos
+  for i in 0..<rem {
+    self.buf[i] = data[pos + i]
+  }
+  self.buffered_size = rem
+}
+
+///|
+pub fn Xxh3::update_array(
+  self : Xxh3,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  let tmp = FixedArray::makei(len, fn(i) { data[start + i] })
+  self.update(tmp.unsafe_reinterpret_as_bytes()[:])
+}
+
+///|
+/// Non-destructive digest matching `XXH3_64bits_digest`; safe to call repeatedly
+/// between `update` calls.
+pub fn Xxh3::value(self : Xxh3) -> UInt64 {
+  if self.total_len <= XXH3_MIDSIZE_MAX.to_int64() {
+    let len = self.total_len.to_int()
+    if len <= 16 {
+      return xxh3_len_0to16_gen(self.buf, len, self.seed)
+    } else if len <= 128 {
+      return xxh3_len_17to128_gen(self.buf, len, self.seed)
+    } else {
+      return xxh3_len_129to240_gen(self.buf, len, self.seed)
+    }
+  }
+  let acc_copy = FixedArray::makei(8, fn(i) { self.acc[i] })
+  let mut nb_stripes = self.nb_stripes_so_far
+  if self.buffered_size >= XXH3_STRIPE_LEN {
+    let nb_full = (self.buffered_size - 1) / XXH3_STRIPE_LEN
+    if nb_full > 0 {
+      nb_stripes = xxh3_consume_stripes(
+        acc_copy,
+        nb_stripes,
+        self.secret,
+        self.buf,
+        0,
+        nb_full,
+      )
+    }
+    hw_xxh3_accumulate_512_fixed(
+      acc_copy,
+      self.buf,
+      self.buffered_size - XXH3_STRIPE_LEN,
+      self.secret,
+      XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START,
+    )
+  } else {
+    let last_stripe = FixedArray::make(XXH3_STRIPE_LEN, b'\x00')
+    let catchup = XXH3_STRIPE_LEN - self.buffered_size
+    let tail_off = XXH3_INTERNALBUFFER_SIZE - catchup
+    for i in 0..<catchup {
+      last_stripe[i] = self.buf[tail_off + i]
+    }
+    for i in 0..<self.buffered_size {
+      last_stripe[catchup + i] = self.buf[i]
+    }
+    hw_xxh3_accumulate_512_fixed(
+      acc_copy,
+      last_stripe,
+      0,
+      self.secret,
+      XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START,
+    )
+  }
+  ignore(nb_stripes)
+  let mut result = self.total_len.reinterpret_as_uint64() * XXH64_PRIME1
+  for i in 0..<4 {
+    result += xxh3_mix2accs(
+      acc_copy,
+      i * 2,
+      self.secret,
+      XXH3_SECRET_MERGEACCS_START + i * 16,
+    )
+  }
+  xxh3_avalanche(result)
+}

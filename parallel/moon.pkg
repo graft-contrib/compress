@@ -1,0 +1,22 @@
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/checksum",
+  "graft-contrib/compress/gzip",
+  "graft-contrib/compress/zlib",
+  "graft-contrib/compress/lz4",
+  "graft-contrib/compress/zstd",
+  "graft-contrib/braid",
+}
+
+import {
+  "graft-contrib/braid",
+  "graft-contrib/compress/checksum",
+  "graft-contrib/compress/gzip",
+  "graft-contrib/compress/zlib",
+  "graft-contrib/compress/lz4",
+  "graft-contrib/compress/zstd",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "native"

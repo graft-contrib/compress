@@ -1,0 +1,207 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress/typed"
+
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/lz4",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn crc32_bytes(BytesView) -> UInt32
+
+pub fn[T : CodecFrame] read_frame_val(FrameReader) -> T raise @compress.CompressError
+
+pub fn[T : CodecFrame] write_frame_val(FrameBuf, T) -> Unit
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct BlockConfig {
+  block_bits : Int32
+  block_bytes : Int32
+  level : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FlateCodec {
+}
+pub fn FlateCodec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn FlateCodec::default_options(Self) -> FlateOptions
+pub fn FlateCodec::encode(Self, BytesView, FlateOptions) -> Bytes
+pub fn FlateCodec::inspect_header(Self, BytesView) -> FlateHeader raise @compress.CompressError
+pub fn FlateCodec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FlateHeader {
+  final_block : Bool
+  block_type : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FlateOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+pub struct FrameBuf {
+  buf : Array[Byte]
+}
+pub fn FrameBuf::new() -> Self
+pub fn FrameBuf::push_byte(Self, Byte) -> Unit
+pub fn FrameBuf::push_bytes(Self, BytesView) -> Unit
+pub fn FrameBuf::push_u32_le(Self, UInt32) -> Unit
+pub fn FrameBuf::push_u64_le(Self, UInt64) -> Unit
+pub fn FrameBuf::to_bytes(Self) -> Bytes
+
+pub struct FrameReader {
+  data : Bytes
+  mut pos : Int32
+}
+pub fn FrameReader::new(Bytes) -> Self
+pub fn FrameReader::read_byte(Self) -> Byte raise @compress.CompressError
+pub fn FrameReader::read_bytes(Self, Int32) -> Bytes raise @compress.CompressError
+pub fn FrameReader::read_u32_le(Self) -> UInt32 raise @compress.CompressError
+pub fn FrameReader::read_u64_le(Self) -> UInt64 raise @compress.CompressError
+pub fn FrameReader::remaining(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct GzipCodec {
+}
+pub fn GzipCodec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn GzipCodec::default_options(Self) -> GzipOptions
+pub fn GzipCodec::encode(Self, BytesView, GzipOptions) -> Bytes
+pub fn GzipCodec::inspect_header(Self, BytesView) -> GzipHeader raise @compress.CompressError
+pub fn GzipCodec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct GzipHeader {
+  comp_method : Int32
+  flags : Int32
+  mtime : UInt32
+  extra_flags : Int32
+  os : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct GzipOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct IdentityCodec {
+}
+pub fn IdentityCodec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn IdentityCodec::default_options(Self) -> IdentityOptions
+pub fn IdentityCodec::encode(Self, BytesView, IdentityOptions) -> Bytes
+pub fn IdentityCodec::inspect_header(Self, BytesView) -> IdentityHeader raise @compress.CompressError
+pub fn IdentityCodec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct IdentityHeader {
+  byte_len : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct IdentityOptions {
+  tag : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Lz4Codec {
+}
+pub fn Lz4Codec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn Lz4Codec::default_options(Self) -> Lz4Options
+pub fn Lz4Codec::encode(Self, BytesView, Lz4Options) -> Bytes
+pub fn Lz4Codec::inspect_header(Self, BytesView) -> Lz4Header raise @compress.CompressError
+pub fn Lz4Codec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Lz4Header {
+  block_max_bytes : Int32
+  block_independent : Bool
+  block_checksum : Bool
+  content_checksum : Bool
+  content_size : UInt64?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Lz4Options {
+  frame : @lz4.FrameOptions
+  level : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct OutputBudget {
+  max_output_bytes : Int32
+}
+pub fn OutputBudget::default() -> Self
+pub fn OutputBudget::new(Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZlibCodec {
+}
+pub fn ZlibCodec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn ZlibCodec::default_options(Self) -> ZlibOptions
+pub fn ZlibCodec::encode(Self, BytesView, ZlibOptions) -> Bytes
+pub fn ZlibCodec::inspect_header(Self, BytesView) -> ZlibHeader raise @compress.CompressError
+pub fn ZlibCodec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZlibHeader {
+  comp_method : Int32
+  window_bits : Int32
+  has_dict : Bool
+  level_hint : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZlibOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZstdCodec {
+}
+pub fn ZstdCodec::decode(Self, BytesView, Int32) -> Bytes raise @compress.CompressError
+pub fn ZstdCodec::default_options(Self) -> ZstdOptions
+pub fn ZstdCodec::encode(Self, BytesView, ZstdOptions) -> Bytes
+pub fn ZstdCodec::inspect_header(Self, BytesView) -> ZstdHeader raise @compress.CompressError
+pub fn ZstdCodec::name(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZstdHeader {
+  window_bytes : Int32
+  single_segment : Bool
+  content_checksum : Bool
+  dict_id : UInt32?
+  content_size : UInt64?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ZstdOptions {
+  level : Int32
+  content_checksum : Bool
+}
+
+// Type aliases
+
+// Traits
+pub(open) trait CodecFrame {
+  fn write_frame(Self, FrameBuf) -> Unit
+  fn read_frame(FrameReader) -> Self raise @compress.CompressError
+}
+pub impl CodecFrame for Bool
+pub impl CodecFrame for Byte
+pub impl CodecFrame for Int32
+pub impl CodecFrame for Int64
+pub impl CodecFrame for UInt32
+pub impl CodecFrame for UInt64
+pub impl CodecFrame for Double
+pub impl CodecFrame for String
+pub impl[T : CodecFrame] CodecFrame for T?
+pub impl CodecFrame for Bytes
+pub impl[T : CodecFrame] CodecFrame for Array[T]

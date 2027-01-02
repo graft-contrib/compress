@@ -1,0 +1,565 @@
+///|
+const XXH32_PRIME1 : UInt32 = 0x9E3779B1U
+
+///|
+const XXH32_PRIME2 : UInt32 = 0x85EBCA77U
+
+///|
+const XXH32_PRIME3 : UInt32 = 0xC2B2AE3DU
+
+///|
+const XXH32_PRIME4 : UInt32 = 0x27D4EB2FU
+
+///|
+const XXH32_PRIME5 : UInt32 = 0x165667B1U
+
+///|
+const XXH64_PRIME1 : UInt64 = 0x9E3779B185EBCA87UL
+
+///|
+const XXH64_PRIME2 : UInt64 = 0xC2B2AE3D27D4EB4FUL
+
+///|
+const XXH64_PRIME3 : UInt64 = 0x165667B19E3779F9UL
+
+///|
+const XXH64_PRIME4 : UInt64 = 0x85EBCA77C2B2AE63UL
+
+///|
+const XXH64_PRIME5 : UInt64 = 0x27D4EB2F165667C5UL
+
+///|
+fn rotl32(x : UInt32, r : Int32) -> UInt32 {
+  (x << r) | (x >> (32 - r))
+}
+
+///|
+fn rotl64(x : UInt64, r : Int32) -> UInt64 {
+  (x << r) | (x >> (64 - r))
+}
+
+///|
+const XxhLeReaders = @cgen.le_io! {
+  read_u32: read_le_u32_view, BytesView;
+  read_u64: read_le_u64_view, BytesView, read_le_u32_view;
+  read_u32: read_le_u32_fixed, FixedArray[Byte];
+  read_u64: read_le_u64_fixed, FixedArray[Byte], read_le_u32_fixed;
+  read_u32: read_le_u32_arr, Array[Byte];
+  read_u64: read_le_u64_arr, Array[Byte], read_le_u32_arr;
+}
+
+///|
+priv trait XxhReadable {
+  read_byte(Self, Int32) -> Byte
+  read_u32(Self, Int32) -> UInt32
+  read_u64(Self, Int32) -> UInt64
+}
+
+///|
+impl XxhReadable for BytesView with read_byte(self, off) {
+  self[off]
+}
+
+///|
+impl XxhReadable for BytesView with read_u32(self, off) {
+  read_le_u32_view(self, off)
+}
+
+///|
+impl XxhReadable for BytesView with read_u64(self, off) {
+  read_le_u64_view(self, off)
+}
+
+///|
+impl XxhReadable for FixedArray[Byte] with read_byte(self, off) {
+  self[off]
+}
+
+///|
+impl XxhReadable for FixedArray[Byte] with read_u32(self, off) {
+  read_le_u32_fixed(self, off)
+}
+
+///|
+impl XxhReadable for FixedArray[Byte] with read_u64(self, off) {
+  read_le_u64_fixed(self, off)
+}
+
+///|
+impl XxhReadable for Array[Byte] with read_byte(self, off) {
+  self[off]
+}
+
+///|
+impl XxhReadable for Array[Byte] with read_u32(self, off) {
+  read_le_u32_arr(self, off)
+}
+
+///|
+impl XxhReadable for Array[Byte] with read_u64(self, off) {
+  read_le_u64_arr(self, off)
+}
+
+///|
+fn xxh32_round(acc : UInt32, input : UInt32) -> UInt32 {
+  rotl32(acc + input * XXH32_PRIME2, 13) * XXH32_PRIME1
+}
+
+///|
+fn xxh32_avalanche(h_in : UInt32) -> UInt32 {
+  let mut h = h_in
+  h = h ^ (h >> 15)
+  h = h * XXH32_PRIME2
+  h = h ^ (h >> 13)
+  h = h * XXH32_PRIME3
+  h = h ^ (h >> 16)
+  h
+}
+
+///|
+fn xxh32_init_lanes(seed : UInt32) -> #(
+  v1 : UInt32,
+  v2 : UInt32,
+  v3 : UInt32,
+  v4 : UInt32,
+) {
+  #(
+    v1 = seed + XXH32_PRIME1 + XXH32_PRIME2,
+    v2 = seed + XXH32_PRIME2,
+    v3 = seed,
+    v4 = seed - XXH32_PRIME1,
+  )
+}
+
+///|
+/// Computes the XXH32 hash of `data` with the given `seed` (default `0`).
+pub fn xxh32(data : BytesView, seed~ : UInt32 = 0U) -> UInt32 {
+  let len = data.length()
+  let mut p = 0
+  let mut h : UInt32 = if len >= 16 {
+    let #(v1~, v2~, v3~, v4~) = xxh32_init_lanes(seed)
+    let mut a1 = v1
+    let mut a2 = v2
+    let mut a3 = v3
+    let mut a4 = v4
+    let limit = len - 16
+    while p <= limit {
+      a1 = xxh32_round(a1, read_le_u32_view(data, p))
+      a2 = xxh32_round(a2, read_le_u32_view(data, p + 4))
+      a3 = xxh32_round(a3, read_le_u32_view(data, p + 8))
+      a4 = xxh32_round(a4, read_le_u32_view(data, p + 12))
+      p += 16
+    }
+    rotl32(a1, 1) + rotl32(a2, 7) + rotl32(a3, 12) + rotl32(a4, 18)
+  } else {
+    seed + XXH32_PRIME5
+  }
+  h = h + len.reinterpret_as_uint()
+  while p + 4 <= len {
+    h = rotl32(h + read_le_u32_view(data, p) * XXH32_PRIME3, 17) * XXH32_PRIME4
+    p += 4
+  }
+  while p < len {
+    h = rotl32(h + data[p].to_uint() * XXH32_PRIME5, 11) * XXH32_PRIME1
+    p += 1
+  }
+  xxh32_avalanche(h)
+}
+
+///|
+/// Streaming XXH32 hasher.
+struct Xxh32 {
+  mut total_len : UInt64
+  mut v1 : UInt32
+  mut v2 : UInt32
+  mut v3 : UInt32
+  mut v4 : UInt32
+  mem : FixedArray[Byte]
+  mut mem_size : Int32
+  mut seed : UInt32
+}
+
+///|
+pub fn Xxh32::new(seed~ : UInt32 = 0U) -> Xxh32 {
+  let #(v1~, v2~, v3~, v4~) = xxh32_init_lanes(seed)
+  {
+    total_len: 0UL,
+    v1,
+    v2,
+    v3,
+    v4,
+    mem: FixedArray::make(16, b'\x00'),
+    mem_size: 0,
+    seed,
+  }
+}
+
+///|
+pub fn Xxh32::reset(self : Xxh32, seed~ : UInt32 = 0U) -> Unit {
+  let #(v1~, v2~, v3~, v4~) = xxh32_init_lanes(seed)
+  self.total_len = 0UL
+  self.v1 = v1
+  self.v2 = v2
+  self.v3 = v3
+  self.v4 = v4
+  self.mem_size = 0
+  self.seed = seed
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh32_update_buf(
+  self : Xxh32,
+  data : B,
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  self.total_len += len.to_uint64()
+  let mut p = 0
+  if self.mem_size + len < 16 {
+    for i in 0..<len {
+      self.mem[self.mem_size + i] = XxhReadable::read_byte(data, start + i)
+    }
+    self.mem_size += len
+    return
+  }
+  if self.mem_size > 0 {
+    let fill = 16 - self.mem_size
+    for i in 0..<fill {
+      self.mem[self.mem_size + i] = XxhReadable::read_byte(data, start + i)
+    }
+    self.v1 = xxh32_round(self.v1, read_le_u32_fixed(self.mem, 0))
+    self.v2 = xxh32_round(self.v2, read_le_u32_fixed(self.mem, 4))
+    self.v3 = xxh32_round(self.v3, read_le_u32_fixed(self.mem, 8))
+    self.v4 = xxh32_round(self.v4, read_le_u32_fixed(self.mem, 12))
+    p = fill
+    self.mem_size = 0
+  }
+  let limit = len - 16
+  while p <= limit {
+    let off = start + p
+    self.v1 = xxh32_round(self.v1, XxhReadable::read_u32(data, off))
+    self.v2 = xxh32_round(self.v2, XxhReadable::read_u32(data, off + 4))
+    self.v3 = xxh32_round(self.v3, XxhReadable::read_u32(data, off + 8))
+    self.v4 = xxh32_round(self.v4, XxhReadable::read_u32(data, off + 12))
+    p += 16
+  }
+  let rem = len - p
+  for i in 0..<rem {
+    self.mem[i] = XxhReadable::read_byte(data, start + p + i)
+  }
+  self.mem_size = rem
+}
+
+///|
+pub fn Xxh32::update(self : Xxh32, data : BytesView) -> Unit {
+  xxh32_update_buf(self, data, 0, data.length())
+}
+
+///|
+pub fn Xxh32::update_array(
+  self : Xxh32,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  xxh32_update_buf(self, data, start, len)
+}
+
+///|
+pub fn Xxh32::value(self : Xxh32) -> UInt32 {
+  let mut h : UInt32 = if self.total_len >= 16UL {
+    rotl32(self.v1, 1) + rotl32(self.v2, 7) + rotl32(self.v3, 12) +
+      rotl32(self.v4, 18)
+  } else {
+    self.seed + XXH32_PRIME5
+  }
+  h = h + self.total_len.to_uint()
+  let mut p = 0
+  while p + 4 <= self.mem_size {
+    h = rotl32(h + read_le_u32_fixed(self.mem, p) * XXH32_PRIME3, 17) *
+      XXH32_PRIME4
+    p += 4
+  }
+  while p < self.mem_size {
+    h = rotl32(h + self.mem[p].to_uint() * XXH32_PRIME5, 11) * XXH32_PRIME1
+    p += 1
+  }
+  xxh32_avalanche(h)
+}
+
+///|
+fn xxh64_round(acc : UInt64, input : UInt64) -> UInt64 {
+  rotl64(acc + input * XXH64_PRIME2, 31) * XXH64_PRIME1
+}
+
+///|
+fn xxh64_merge_round(acc : UInt64, val : UInt64) -> UInt64 {
+  let v = xxh64_round(0UL, val)
+  (acc ^ v) * XXH64_PRIME1 + XXH64_PRIME4
+}
+
+///|
+fn xxh64_avalanche(h_in : UInt64) -> UInt64 {
+  let mut h = h_in
+  h = h ^ (h >> 33)
+  h = h * XXH64_PRIME2
+  h = h ^ (h >> 29)
+  h = h * XXH64_PRIME3
+  h = h ^ (h >> 32)
+  h
+}
+
+///|
+fn xxh64_init_lanes(seed : UInt64) -> #(
+  v1 : UInt64,
+  v2 : UInt64,
+  v3 : UInt64,
+  v4 : UInt64,
+) {
+  #(
+    v1 = seed + XXH64_PRIME1 + XXH64_PRIME2,
+    v2 = seed + XXH64_PRIME2,
+    v3 = seed,
+    v4 = seed - XXH64_PRIME1,
+  )
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh64_buf(
+  data : B,
+  start : Int32,
+  len : Int32,
+  seed : UInt64,
+) -> UInt64 {
+  let mut p = 0
+  let mut h : UInt64 = if len >= 32 {
+    let #(v1~, v2~, v3~, v4~) = xxh64_init_lanes(seed)
+    let mut a1 = v1
+    let mut a2 = v2
+    let mut a3 = v3
+    let mut a4 = v4
+    let limit = len - 32
+    while p <= limit {
+      let off = start + p
+      a1 = xxh64_round(a1, XxhReadable::read_u64(data, off))
+      a2 = xxh64_round(a2, XxhReadable::read_u64(data, off + 8))
+      a3 = xxh64_round(a3, XxhReadable::read_u64(data, off + 16))
+      a4 = xxh64_round(a4, XxhReadable::read_u64(data, off + 24))
+      p += 32
+    }
+    let mut merged = rotl64(a1, 1) + rotl64(a2, 7) + rotl64(a3, 12) +
+      rotl64(a4, 18)
+    merged = xxh64_merge_round(merged, a1)
+    merged = xxh64_merge_round(merged, a2)
+    merged = xxh64_merge_round(merged, a3)
+    merged = xxh64_merge_round(merged, a4)
+    merged
+  } else {
+    seed + XXH64_PRIME5
+  }
+  h = h + len.to_uint64()
+  while p + 8 <= len {
+    let k1 = xxh64_round(0UL, XxhReadable::read_u64(data, start + p))
+    h = rotl64(h ^ k1, 27) * XXH64_PRIME1 + XXH64_PRIME4
+    p += 8
+  }
+  if p + 4 <= len {
+    h = rotl64(
+      h ^ (XxhReadable::read_u32(data, start + p).to_uint64() * XXH64_PRIME1),
+      23,
+    ) *
+      XXH64_PRIME2 +
+      XXH64_PRIME3
+    p += 4
+  }
+  while p < len {
+    h = rotl64(
+      h ^ (XxhReadable::read_byte(data, start + p).to_uint64() * XXH64_PRIME5),
+      11,
+    ) *
+      XXH64_PRIME1
+    p += 1
+  }
+  xxh64_avalanche(h)
+}
+
+///|
+/// Computes the XXH64 hash of `data` with the given `seed` (default `0`).
+pub fn xxh64(data : BytesView, seed~ : UInt64 = 0UL) -> UInt64 {
+  xxh64_buf(data, 0, data.length(), seed)
+}
+
+///|
+/// Zero-copy XXH64 over an `Array[Byte]` range `[start, start + len)`.
+pub fn xxh64_array(
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+  seed~ : UInt64 = 0UL,
+) -> UInt64 {
+  xxh64_buf(data, start, len, seed)
+}
+
+///|
+fn format_hex_u64(h : UInt64) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder()
+  let mut shift = 60
+  while shift >= 0 {
+    let nib = ((h >> shift) & 0xFUL).to_int()
+    sb.write_char(hex[nib].to_int().unsafe_to_char())
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///|
+/// Computes the lowercase 16-char hexadecimal XXH64 digest of `data`.
+pub fn xxh64_hex(data : BytesView, seed~ : UInt64 = 0UL) -> String {
+  format_hex_u64(xxh64(data, seed~))
+}
+
+///|
+/// Streaming XXH64 hasher.
+struct Xxh64 {
+  mut total_len : UInt64
+  mut v1 : UInt64
+  mut v2 : UInt64
+  mut v3 : UInt64
+  mut v4 : UInt64
+  mem : FixedArray[Byte]
+  mut mem_size : Int32
+  mut seed : UInt64
+}
+
+///|
+pub fn Xxh64::new(seed~ : UInt64 = 0UL) -> Xxh64 {
+  let #(v1~, v2~, v3~, v4~) = xxh64_init_lanes(seed)
+  {
+    total_len: 0UL,
+    v1,
+    v2,
+    v3,
+    v4,
+    mem: FixedArray::make(32, b'\x00'),
+    mem_size: 0,
+    seed,
+  }
+}
+
+///|
+pub fn Xxh64::reset(self : Xxh64, seed~ : UInt64 = 0UL) -> Unit {
+  let #(v1~, v2~, v3~, v4~) = xxh64_init_lanes(seed)
+  self.total_len = 0UL
+  self.v1 = v1
+  self.v2 = v2
+  self.v3 = v3
+  self.v4 = v4
+  self.mem_size = 0
+  self.seed = seed
+}
+
+///|
+#graft.monomorph
+fn[B : XxhReadable] xxh64_update_buf(
+  self : Xxh64,
+  data : B,
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  self.total_len += len.to_uint64()
+  let mut p = 0
+  if self.mem_size + len < 32 {
+    for i in 0..<len {
+      self.mem[self.mem_size + i] = XxhReadable::read_byte(data, start + i)
+    }
+    self.mem_size += len
+    return
+  }
+  if self.mem_size > 0 {
+    let fill = 32 - self.mem_size
+    for i in 0..<fill {
+      self.mem[self.mem_size + i] = XxhReadable::read_byte(data, start + i)
+    }
+    self.v1 = xxh64_round(self.v1, read_le_u64_fixed(self.mem, 0))
+    self.v2 = xxh64_round(self.v2, read_le_u64_fixed(self.mem, 8))
+    self.v3 = xxh64_round(self.v3, read_le_u64_fixed(self.mem, 16))
+    self.v4 = xxh64_round(self.v4, read_le_u64_fixed(self.mem, 24))
+    p = fill
+    self.mem_size = 0
+  }
+  let limit = len - 32
+  while p <= limit {
+    let off = start + p
+    self.v1 = xxh64_round(self.v1, XxhReadable::read_u64(data, off))
+    self.v2 = xxh64_round(self.v2, XxhReadable::read_u64(data, off + 8))
+    self.v3 = xxh64_round(self.v3, XxhReadable::read_u64(data, off + 16))
+    self.v4 = xxh64_round(self.v4, XxhReadable::read_u64(data, off + 24))
+    p += 32
+  }
+  let rem = len - p
+  for i in 0..<rem {
+    self.mem[i] = XxhReadable::read_byte(data, start + p + i)
+  }
+  self.mem_size = rem
+}
+
+///|
+pub fn Xxh64::update(self : Xxh64, data : BytesView) -> Unit {
+  xxh64_update_buf(self, data, 0, data.length())
+}
+
+///|
+pub fn Xxh64::update_array(
+  self : Xxh64,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  xxh64_update_buf(self, data, start, len)
+}
+
+///|
+pub fn Xxh64::value(self : Xxh64) -> UInt64 {
+  let mut h : UInt64 = if self.total_len >= 32UL {
+    let mut merged = rotl64(self.v1, 1) + rotl64(self.v2, 7) +
+      rotl64(self.v3, 12) +
+      rotl64(self.v4, 18)
+    merged = xxh64_merge_round(merged, self.v1)
+    merged = xxh64_merge_round(merged, self.v2)
+    merged = xxh64_merge_round(merged, self.v3)
+    merged = xxh64_merge_round(merged, self.v4)
+    merged
+  } else {
+    self.seed + XXH64_PRIME5
+  }
+  h = h + self.total_len
+  let mut p = 0
+  while p + 8 <= self.mem_size {
+    let k1 = xxh64_round(0UL, read_le_u64_fixed(self.mem, p))
+    h = rotl64(h ^ k1, 27) * XXH64_PRIME1 + XXH64_PRIME4
+    p += 8
+  }
+  if p + 4 <= self.mem_size {
+    h = rotl64(
+      h ^ (read_le_u32_fixed(self.mem, p).to_uint64() * XXH64_PRIME1),
+      23,
+    ) *
+      XXH64_PRIME2 +
+      XXH64_PRIME3
+    p += 4
+  }
+  while p < self.mem_size {
+    h = rotl64(h ^ (self.mem[p].to_uint64() * XXH64_PRIME5), 11) * XXH64_PRIME1
+    p += 1
+  }
+  xxh64_avalanche(h)
+}

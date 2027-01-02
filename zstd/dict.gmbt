@@ -1,0 +1,166 @@
+///|
+const ZSTD_DICT_MAGIC : UInt32 = 0xEC30A437U
+
+///|
+const ZstdStaticTables = @cgen.zstd_tables! {}
+
+///|
+const ZstdLeIo = @cgen.le_io! {
+  read_u16: zstd_read_le_u16, BytesView;
+  read_u24: zstd_read_le_u24, BytesView;
+  read_u32: zstd_read_le_u32, BytesView;
+  read_u64: zstd_read_le_u64, BytesView, zstd_read_le_u32;
+  push_u16: zstd_push_le_u16;
+  push_u24: zstd_push_le_u24;
+  push_u32: zstd_push_le_u32;
+}
+
+///|
+/// Thread-local RFC 8878 decoding tables (zero module-level `let` heap globals,
+/// 100% safe to construct and use concurrently across `braid` worker threads).
+priv struct ZstdDecTables {
+  ll_baselines : FixedArray[Int32]
+  ll_extra_bits : FixedArray[Int32]
+  ml_baselines : FixedArray[Int32]
+  ml_extra_bits : FixedArray[Int32]
+  predef_ll : FseDecodeTable
+  predef_ml : FseDecodeTable
+  predef_of : FseDecodeTable
+}
+
+///|
+fn make_zstd_dec_tables() -> ZstdDecTables {
+  {
+    ll_baselines: zstd_ll_base_table(),
+    ll_extra_bits: zstd_ll_extra_table(),
+    ml_baselines: zstd_ml_base_table(),
+    ml_extra_bits: zstd_ml_extra_table(),
+    predef_ll: build_predef_fse(zstd_predef_ll_counts(), 6),
+    predef_ml: build_predef_fse(zstd_predef_ml_counts(), 6),
+    predef_of: build_predef_fse(zstd_predef_of_counts(), 5),
+  }
+}
+
+///|
+/// Parsed RFC 8878 §5 dictionary (either formatted `0xEC30A437` or raw content).
+priv struct ParsedDict {
+  dict_id : UInt32
+  content : Bytes
+  rep1 : Int32
+  rep2 : Int32
+  rep3 : Int32
+  huff : HuffDecodeTable?
+  ll : FseDecodeTable?
+  of_tbl : FseDecodeTable?
+  ml : FseDecodeTable?
+}
+
+///|
+fn parse_zstd_dict(
+  dict : BytesView,
+) -> ParsedDict raise @compress.CompressError {
+  if dict.length() >= 8 && zstd_read_le_u32(dict, 0) == ZSTD_DICT_MAGIC {
+    let dict_id = zstd_read_le_u32(dict, 4)
+    if dict_id == 0U {
+      raise @compress.CompressError::invalid_header(
+        "zstd: formatted dictionary has zero dictID",
+      )
+    }
+    let mut pos = 8
+    let #(table = huff, consumed = h_used) = read_huff_table(dict[pos:])
+    pos += h_used
+    let #(
+      counts = of_counts,
+      accuracy_log = of_log,
+      consumed = of_used,
+    ) = read_fse_n_count(dict[pos:], 31, 8)
+    let of_tbl = build_fse_decode_table(of_counts, of_log)
+    pos += of_used
+    let #(
+      counts = ml_counts,
+      accuracy_log = ml_log,
+      consumed = ml_used,
+    ) = read_fse_n_count(dict[pos:], 52, 9)
+    let ml_tbl = build_fse_decode_table(ml_counts, ml_log)
+    pos += ml_used
+    let #(
+      counts = ll_counts,
+      accuracy_log = ll_log,
+      consumed = ll_used,
+    ) = read_fse_n_count(dict[pos:], 35, 9)
+    let ll_tbl = build_fse_decode_table(ll_counts, ll_log)
+    pos += ll_used
+    guard pos + 12 <= dict.length() else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated dictionary repeat offsets",
+      )
+    }
+    let rep1 = zstd_read_le_u32(dict, pos).reinterpret_as_int()
+    let rep2 = zstd_read_le_u32(dict, pos + 4).reinterpret_as_int()
+    let rep3 = zstd_read_le_u32(dict, pos + 8).reinterpret_as_int()
+    pos += 12
+    let content = dict[pos:].to_owned()
+    let clen = content.length()
+    guard rep1 > 0 &&
+      rep1 <= clen &&
+      rep2 > 0 &&
+      rep2 <= clen &&
+      rep3 > 0 &&
+      rep3 <= clen else {
+      raise @compress.CompressError::invalid_header(
+        "zstd: dictionary repeat offset out of range",
+      )
+    }
+    {
+      dict_id,
+      content,
+      rep1,
+      rep2,
+      rep3,
+      huff: Some(huff),
+      ll: Some(ll_tbl),
+      of_tbl: Some(of_tbl),
+      ml: Some(ml_tbl),
+    }
+  } else {
+    {
+      dict_id: 0U,
+      content: dict.to_owned(),
+      rep1: 1,
+      rep2: 4,
+      rep3: 8,
+      huff: None,
+      ll: None,
+      of_tbl: None,
+      ml: None,
+    }
+  }
+}
+
+///|
+/// Lightweight dict metadata parser for encoding (skips building decode FSE/Huffman tables).
+fn parse_zstd_dict_for_encode(dict : BytesView) -> #(
+  dict_id : UInt32,
+  content : Bytes,
+  rep1 : Int32,
+  rep2 : Int32,
+  rep3 : Int32,
+) {
+  let parsed = parse_zstd_dict(dict) catch {
+    _ =>
+      return #(
+        dict_id = 0U,
+        content = dict.to_owned(),
+        rep1 = 1,
+        rep2 = 4,
+        rep3 = 8,
+      )
+  }
+  #(
+    dict_id = parsed.dict_id,
+    content = parsed.content,
+    rep1 = parsed.rep1,
+    rep2 = parsed.rep2,
+    rep3 = parsed.rep3,
+  )
+}

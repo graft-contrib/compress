@@ -1,0 +1,615 @@
+///|
+fn make_lz4_test_data(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  let mut s = 0xDEADBEEFCAFEBABEUL
+  for i in 0..<len {
+    if i % 97 < 64 {
+      out[i] = b"The quick brown fox jumps over the lazy dog! 0123456789\n" [i %
+        56]
+    } else {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      out[i] = (s >> 24).to_byte()
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "lz4 block roundtrip, overlapping RLE, invalid offset, and bomb guard" {
+  for src in [
+    b"",
+    b"a",
+    b"short",
+    b"AAAAAAAAAAAA",
+    b"A".repeat(1000),
+    b"abc".repeat(500),
+    make_lz4_test_data(4096),
+  ] {
+    let blk = @lz4.compress_block(src[:])
+    let dec = @lz4.decompress_block(blk[:], uncompressed_size=src.length())
+    assert_eq(dec, src)
+  }
+
+  let bad_off = b"\x10A\x00\x00"
+  let mut caught = false
+  let _ = @lz4.decompress_block(bad_off[:], uncompressed_size=16) catch {
+    InvalidStream(_) => {
+      caught = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught)
+
+  let comp = @lz4.compress_block(b"Z".repeat(200)[:])
+  let mut bombed = false
+  let _ = @lz4.decompress_block(comp[:], uncompressed_size=16) catch {
+    OutputLimitExceeded(..) => {
+      bombed = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bombed)
+}
+
+///|
+test "lz4 frame independent, linked, checksums, multi-frame, skippable, and fuzz" {
+  let src = make_lz4_test_data(200000)
+
+  let opts_indep : @lz4.FrameOptions = {
+    block_max_size: Max64KB,
+    block_independent: true,
+    block_checksum: true,
+    content_checksum: true,
+    content_size: true,
+  }
+  let f_indep = @lz4.compress(src[:], options=opts_indep)
+  assert_true(f_indep.length() < src.length())
+  assert_eq(@lz4.decompress(f_indep[:]), src)
+
+  let opts_linked : @lz4.FrameOptions = {
+    block_max_size: Max64KB,
+    block_independent: false,
+    block_checksum: true,
+    content_checksum: true,
+    content_size: true,
+  }
+  let f_linked = @lz4.compress(src[:], options=opts_linked)
+  assert_eq(@lz4.decompress(f_linked[:]), src)
+
+  let f1 = @lz4.compress(b"frame one " [:])
+  let f2 = @lz4.compress(b"frame two!" [:])
+  let concat : Array[Byte] = [
+    b'\x52',
+    b'\x2A',
+    b'\x4D',
+    b'\x18',
+    b'\x03',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'x',
+    b'y',
+    b'z',
+  ]
+  for b in f1 {
+    concat.push(b)
+  }
+  for b in f2 {
+    concat.push(b)
+  }
+  assert_eq(
+    @lz4.decompress(Bytes::from_array(concat)[:]),
+    b"frame one frame two!",
+  )
+
+  let f_empty = @lz4.compress(b"" [:])
+  assert_eq(@lz4.decompress(f_empty[:]), b"")
+
+  let bad_cs = Array::from_iter(f_indep.iter())
+  bad_cs[bad_cs.length() - 1] = bad_cs[bad_cs.length() - 1] ^ b'\xFF'
+  let mut caught_cs = false
+  let _ = @lz4.decompress(Bytes::from_array(bad_cs)[:]) catch {
+    ChecksumMismatch(_) => {
+      caught_cs = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_cs)
+
+  let sample = @lz4.compress(make_lz4_test_data(4096)[:])
+  let mut seed = 0xCAFEBABE12345678UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(sample.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @lz4.decompress(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=8192,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+test "lz4 streaming FrameEncoder and FrameDecoder (independent and linked)" {
+  let src = make_lz4_test_data(220000)
+  for indep in [true, false] {
+    let opts : @lz4.FrameOptions = {
+      block_max_size: Max64KB,
+      block_independent: indep,
+      block_checksum: true,
+      content_checksum: true,
+      content_size: true,
+    }
+    let enc = @lz4.FrameEncoder::new(options=opts)
+    let mut pos = 0
+    let mut step = 17
+    while pos < src.length() {
+      let end = if pos + step < src.length() {
+        pos + step
+      } else {
+        src.length()
+      }
+      enc.write(src[pos:end])
+      pos = end
+      step = (step * 5 + 31) % 20000 + 1
+    }
+    let frame = enc.finish()
+    assert_eq(@lz4.decompress(frame[:]), src)
+
+    let dec = @lz4.FrameDecoder::new()
+    let out : Array[Byte] = []
+    pos = 0
+    step = 13
+    while pos < frame.length() {
+      let end = if pos + step < frame.length() {
+        pos + step
+      } else {
+        frame.length()
+      }
+      let chunk = dec.push(frame[pos:end])
+      for b in chunk {
+        out.push(b)
+      }
+      pos = end
+      step = (step * 7 + 11) % 4096 + 1
+    }
+    dec.finish()
+    assert_eq(Bytes::from_array(out), src)
+  }
+
+  let full = @lz4.compress(src[:])
+  let dec_trunc = @lz4.FrameDecoder::new()
+  let _ = dec_trunc.push(full[:full.length() / 2])
+  let mut caught = false
+  dec_trunc.finish() catch {
+    Truncated(_) => caught = true
+    _ => ()
+  }
+  assert_true(caught)
+
+  let sample = @lz4.compress(make_lz4_test_data(4096)[:])
+  let mut seed = 0x2718281828459045UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(sample.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    let chunk_sz = iter % 64 + 1
+    try {
+      let dec = @lz4.FrameDecoder::new(max_output_bytes=8192)
+      let bs = Bytes::from_array(buf)
+      let mut p = 0
+      while p < max_len {
+        let e = if p + chunk_sz < max_len { p + chunk_sz } else { max_len }
+        let _ = dec.push(bs[p:e])
+        p = e
+      }
+      dec.finish()
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+fn make_lz4_prng_data(len : Int32, seed_in : UInt64) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  let mut s = seed_in
+  for i in 0..<len {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    out[i] = (s >> 24).to_byte()
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn make_lz4_pattern(len : Int32, pat : Bytes) -> Bytes {
+  let pn = pat.length()
+  Bytes::makei(len, fn(i) { pat[i % pn] })
+}
+
+///|
+fn make_lz4_structured_corpus(len : Int32) -> Bytes {
+  let phrases : FixedArray[Bytes] = [
+    b"(defn eval-form [env form]\n",
+    b"  (cond\n",
+    b"    (nil? form) nil\n",
+    b"    (vector? form) (mapv (fn [x] (eval-form env x)) form)\n",
+    b"    (map? form) (reduce-kv (fn [m k v] (assoc m k (eval-form env v))) {} form)\n",
+    b"    (symbol? form) (get env form nil)\n",
+    b"    true form))\n",
+    b"pub fn process_chunk(src : BytesView, out : Array[Byte]) -> Int32 {\n",
+    b"  let mut i : Int32 = 0\n",
+    b"  while i < src.length() { out.push(src[i]); i += 1 }\n",
+    b"  out.length()\n}\n",
+  ]
+  let out : Array[Byte] = []
+  let mut idx : Int32 = 0
+  let mut s = 0x9E3779B97F4A7C15UL
+  while out.length() < len {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    let p = phrases[(s % phrases.length().to_uint64()).to_int()]
+    let pn = p.length()
+    for j in 0..<pn {
+      if out.length() >= len {
+        break
+      }
+      out.push(p[j])
+    }
+    if idx % 5 == 0 && out.length() < len {
+      out.push((b'0'.to_int() + idx % 10).to_byte())
+      if out.length() < len {
+        out.push(b'\n')
+      }
+    }
+    idx += 1
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "lz4 hc and optimal block roundtrip across levels, edge sizes, and pathological inputs" {
+  let levels : FixedArray[Int32] = [-1, 0, 1, 3, 6, 9, 10, 11, 12, 99]
+  let edge_sizes : FixedArray[Int32] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    64,
+    269,
+    270,
+    271,
+    4095,
+    4096,
+    4097,
+    65535,
+    65536,
+    65537,
+  ]
+  for sz in edge_sizes {
+    let src = make_lz4_test_data(sz)
+    for lvl in levels {
+      let comp = @lz4.compress_block(src[:], level=lvl)
+      let dec = @lz4.decompress_block(comp[:], uncompressed_size=sz)
+      assert_eq(dec, src)
+    }
+  }
+
+  let pathological : FixedArray[Bytes] = [
+    Bytes::make(65536, b'\x00'),
+    make_lz4_pattern(65536, b"ab"),
+    make_lz4_pattern(65536, b"abc"),
+    make_lz4_pattern(65536, b"1234567"),
+    make_lz4_prng_data(65536, 0xA5A5F0F012345678UL),
+    make_lz4_prng_data(14, 0x1111UL),
+    make_lz4_prng_data(15, 0x2222UL),
+    make_lz4_prng_data(16, 0x3333UL),
+    make_lz4_prng_data(269, 0x4444UL),
+    make_lz4_prng_data(270, 0x5555UL),
+    make_lz4_prng_data(271, 0x6666UL),
+  ]
+  for src in pathological {
+    for lvl in [0, 3, 9, 10, 12] {
+      let comp = @lz4.compress_block(src[:], level=lvl)
+      let dec = @lz4.decompress_block(comp[:], uncompressed_size=src.length())
+      assert_eq(dec, src)
+    }
+  }
+
+  let big = make_lz4_structured_corpus(200000)
+  for lvl in [0, 3, 6, 9, 10, 11, 12] {
+    let comp = @lz4.compress_block(big[:], level=lvl)
+    let dec = @lz4.decompress_block(comp[:], uncompressed_size=big.length())
+    assert_eq(dec, big)
+  }
+}
+
+///|
+test "lz4 hc compression ratio monotonicity, dict blocks, frames, and streaming" {
+  let corpus = make_lz4_structured_corpus(120000)
+  let c0 = @lz4.compress_block(corpus[:], level=0)
+  let c3 = @lz4.compress_block(corpus[:], level=3)
+  let c9 = @lz4.compress_block(corpus[:], level=9)
+  let c10 = @lz4.compress_block(corpus[:], level=10)
+  let c12 = @lz4.compress_block(corpus[:], level=12)
+  assert_true(c3.length() < c0.length())
+  assert_true(c9.length() < c0.length())
+  assert_true(c12.length() <= c9.length())
+  assert_true(c10.length() <= c3.length())
+  for c in [c0, c3, c9, c10, c12] {
+    assert_eq(
+      @lz4.decompress_block(c[:], uncompressed_size=corpus.length()),
+      corpus,
+    )
+  }
+
+  let dict_small = make_lz4_structured_corpus(16384)
+  let dict_big = make_lz4_structured_corpus(70000)
+  let payload = make_lz4_structured_corpus(32768)
+  for dict in [dict_small, dict_big] {
+    for lvl in [0, 9, 12] {
+      let comp = @lz4.compress_block(payload[:], level=lvl, dict=dict[:])
+      let dec = @lz4.decompress_block(
+        comp[:],
+        uncompressed_size=payload.length(),
+        dict=dict[:],
+      )
+      assert_eq(dec, payload)
+    }
+  }
+
+  let opts_indep : @lz4.FrameOptions = {
+    block_max_size: Max64KB,
+    block_independent: true,
+    block_checksum: true,
+    content_checksum: true,
+    content_size: true,
+  }
+  let opts_linked : @lz4.FrameOptions = {
+    block_max_size: Max64KB,
+    block_independent: false,
+    block_checksum: true,
+    content_checksum: true,
+    content_size: true,
+  }
+  let f_fast = @lz4.compress(corpus[:], options=opts_indep, level=0)
+  let f_indep_12 = @lz4.compress(corpus[:], options=opts_indep, level=12)
+  let f_linked_12 = @lz4.compress(corpus[:], options=opts_linked, level=12)
+  assert_true(f_indep_12.length() <= f_fast.length())
+  assert_true(f_linked_12.length() <= f_indep_12.length())
+  assert_eq(@lz4.decompress(f_indep_12[:]), corpus)
+  assert_eq(@lz4.decompress(f_linked_12[:]), corpus)
+
+  for lvl in [3, 9, 12] {
+    for opts in [opts_indep, opts_linked] {
+      let f = @lz4.compress(corpus[:], options=opts, level=lvl)
+      assert_eq(@lz4.decompress(f[:]), corpus)
+
+      let enc = @lz4.FrameEncoder::new(options=opts, level=lvl)
+      let mut pos = 0
+      let mut step = 1009
+      while pos < corpus.length() {
+        let end = if pos + step < corpus.length() {
+          pos + step
+        } else {
+          corpus.length()
+        }
+        enc.write(corpus[pos:end])
+        pos = end
+        step = (step * 3 + 503) % 16384 + 1
+      }
+      let sf = enc.finish()
+      assert_eq(@lz4.decompress(sf[:]), corpus)
+      let dec = @lz4.FrameDecoder::new()
+      let out = dec.push(sf[:])
+      dec.finish()
+      assert_eq(out, corpus)
+    }
+  }
+}
+
+///|
+fn make_adv_zero_padded(run_len : Int32, count : Int32) -> Bytes {
+  let out : Array[Byte] = []
+  for i in 0..<count {
+    for _ in 0..<run_len {
+      out.push(b'\x00')
+    }
+    out.push((i & 0xFF).to_byte())
+    out.push(((i >> 8) & 0xFF).to_byte())
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn make_adv_pat_padded(pat : Bytes, repeats : Int32, count : Int32) -> Bytes {
+  let out : Array[Byte] = []
+  for i in 0..<count {
+    for _ in 0..<repeats {
+      for b in pat {
+        out.push(b)
+      }
+    }
+    out.push((i & 0xFF).to_byte())
+    out.push(((i >> 8) & 0xFF).to_byte())
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn make_fuzz_mixed(len : Int32, seed_in : UInt64) -> Bytes {
+  let out : Array[Byte] = []
+  let mut s = seed_in
+  while out.length() < len {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    let mode = (s & 3UL).to_int()
+    let seg = ((s >> 4) % 200UL).to_int() + 1
+    match mode {
+      0 =>
+        for _ in 0..<seg {
+          if out.length() >= len {
+            break
+          }
+          out.push(b'\x00')
+        }
+      1 =>
+        for j in 0..<seg {
+          if out.length() >= len {
+            break
+          }
+          out.push(if (j & 1) == 0 { b'A' } else { b'B' })
+        }
+      2 =>
+        for j in 0..<seg {
+          if out.length() >= len {
+            break
+          }
+          out.push(b"WXYZ" [j & 3])
+        }
+      _ =>
+        for _ in 0..<seg {
+          if out.length() >= len {
+            break
+          }
+          s = s ^ (s << 13)
+          s = s ^ (s >> 7)
+          s = s ^ (s << 17)
+          out.push((s >> 24).to_byte())
+        }
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "lz4 compress_bound, strict final-sequence errors, adversarial runs, and encoder fuzz" {
+  assert_eq(@lz4.compress_bound(-1), 0)
+  assert_eq(@lz4.compress_bound(0), 16)
+  assert_eq(@lz4.compress_bound(255), 272)
+  assert_eq(@lz4.compress_bound(65536), 65809)
+  assert_eq(@lz4.compress_bound(@lz4.LZ4_MAX_INPUT_SIZE + 1), 0)
+
+  let mut caught_eof_match = false
+  let _ = @lz4.decompress_block(
+    b"\x10A\x01\x00" [:],
+    uncompressed_size=16,
+  ) catch {
+    Truncated(_) => {
+      caught_eof_match = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_eof_match)
+
+  let mut caught_trunc_nibble = false
+  let _ = @lz4.decompress_block(b"\x1FA" [:], uncompressed_size=16) catch {
+    Truncated(_) => {
+      caught_trunc_nibble = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_trunc_nibble)
+
+  let adv_zero200 = make_adv_zero_padded(200, 300)
+  let adv_zero300 = make_adv_zero_padded(300, 200)
+  let adv_zero1500 = make_adv_zero_padded(1500, 40)
+  let adv_pat2_400 = make_adv_pat_padded(b"AB", 200, 150)
+  let adv_pat4_400 = make_adv_pat_padded(b"WXYZ", 100, 150)
+  let adv_z0 = @lz4.compress_block(adv_zero300[:], level=0)
+  for lvl in [0, 3, 9, 10, 11, 12] {
+    for src in [
+      adv_zero200,
+      adv_zero300,
+      adv_zero1500,
+      adv_pat2_400,
+      adv_pat4_400,
+    ] {
+      let c = @lz4.compress_block(src[:], level=lvl)
+      assert_true(c.length() <= @lz4.compress_bound(src.length()))
+      assert_eq(
+        @lz4.decompress_block(c[:], uncompressed_size=src.length()),
+        src,
+      )
+    }
+  }
+  for lvl in [10, 11, 12] {
+    let c = @lz4.compress_block(adv_zero300[:], level=lvl)
+    assert_true(c.length() <= adv_z0.length())
+    assert_true(c.length() <= 1201)
+  }
+
+  let mut seed = 0xD1B54A32D192ED03UL
+  let fuzz_levels : FixedArray[Int32] = [0, 3, 6, 9, 10, 12]
+  for iter in 0..<200 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let sz = (seed % 4097UL).to_int()
+    let lvl = fuzz_levels[iter % fuzz_levels.length()]
+    let src = make_fuzz_mixed(sz, seed)
+    let use_dict = iter % 4 == 0
+    let dict = if use_dict {
+      let dsz = if iter % 8 == 0 { 70000 } else { (seed % 2048UL).to_int() }
+      make_fuzz_mixed(dsz, seed ^ 0xA5A5A5A55A5A5A5AUL)
+    } else {
+      b""
+    }
+    let comp = @lz4.compress_block(src[:], level=lvl, dict=dict[:])
+    assert_true(comp.length() <= @lz4.compress_bound(src.length()))
+    let dec = @lz4.decompress_block(
+      comp[:],
+      uncompressed_size=src.length(),
+      dict=dict[:],
+    )
+    assert_eq(dec, src)
+  }
+
+  let big = make_lz4_structured_corpus(200000)
+  let frame = @lz4.compress(big[:], level=9)
+  let dec = @lz4.FrameDecoder::new()
+  let out : Array[Byte] = []
+  let mut pos = 0
+  while pos < frame.length() {
+    let end = if pos + 64 < frame.length() { pos + 64 } else { frame.length() }
+    let chunk = dec.push(frame[pos:end])
+    for b in chunk {
+      out.push(b)
+    }
+    pos = end
+  }
+  dec.finish()
+  assert_eq(Bytes::from_array(out), big)
+}

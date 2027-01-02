@@ -1,0 +1,280 @@
+///|
+/// Self-contained, zero-shared-global RFC 1951 DEFLATE chunk encoder for `braid`
+/// OS worker threads. Never reads any module-level heap globals (avoiding
+/// non-atomic RC races on MoonBit 1.0 RC2 native).
+priv struct LocalBitWriter {
+  out : Array[Byte]
+  mut acc : UInt64
+  mut bits : Int32
+}
+
+///|
+fn LocalBitWriter::new() -> LocalBitWriter {
+  { out: [], acc: 0UL, bits: 0, }
+}
+
+///|
+fn write_lsb(val : UInt32, nbits : Int32) using (bw : LocalBitWriter) -> Unit {
+  if nbits <= 0 {
+    return
+  }
+  bw.acc = bw.acc | (val.to_uint64() << bw.bits)
+  bw.bits += nbits
+  while bw.bits >= 8 {
+    bw.out.push((bw.acc & 0xFFUL).to_byte())
+    bw.acc = bw.acc >> 8
+    bw.bits -= 8
+  }
+}
+
+///|
+fn local_rev_bits(code : UInt32, nbits : Int32) -> UInt32 {
+  let mut c = code
+  let mut r = 0U
+  for _ in 0..<nbits {
+    r = (r << 1) | (c & 1U)
+    c = c >> 1
+  }
+  r
+}
+
+///|
+fn write_msb(code : UInt32, nbits : Int32) using (bw : LocalBitWriter) -> Unit {
+  write_lsb(local_rev_bits(code, nbits), nbits)
+}
+
+///|
+fn align_bw_byte() using (bw : LocalBitWriter) -> Unit {
+  if bw.bits > 0 {
+    bw.out.push((bw.acc & 0xFFUL).to_byte())
+    bw.acc = 0UL
+    bw.bits = 0
+  }
+}
+
+///|
+fn local_write_fixed_lit(sym : Int32) using (bw : LocalBitWriter) -> Unit {
+  if sym <= 143 {
+    write_msb((0x30 + sym).reinterpret_as_uint(), 8)
+  } else if sym <= 255 {
+    write_msb((0x190 + (sym - 144)).reinterpret_as_uint(), 9)
+  } else if sym <= 279 {
+    write_msb((sym - 256).reinterpret_as_uint(), 7)
+  } else {
+    write_msb((0xC0 + (sym - 280)).reinterpret_as_uint(), 8)
+  }
+}
+
+///|
+fn local_write_match(
+  length : Int32,
+  dist : Int32,
+  lb : FixedArray[Int32],
+  le : FixedArray[Int32],
+  db : FixedArray[Int32],
+  de : FixedArray[Int32],
+) using (bw : LocalBitWriter) -> Unit {
+  let mut li = 28
+  for i in 0..<28 {
+    if length < lb[i + 1] {
+      li = i
+      break
+    }
+  }
+  local_write_fixed_lit(257 + li)
+  if le[li] > 0 {
+    write_lsb((length - lb[li]).reinterpret_as_uint(), le[li])
+  }
+  let mut di = 29
+  for i in 0..<29 {
+    if dist < db[i + 1] {
+      di = i
+      break
+    }
+  }
+  write_msb(di.reinterpret_as_uint(), 5)
+  if de[di] > 0 {
+    write_lsb((dist - db[di]).reinterpret_as_uint(), de[di])
+  }
+}
+
+///|
+fn encode_stored_chunk_local(src : BytesView, is_last : Bool) -> Bytes {
+  let out : Array[Byte] = []
+  let n = src.length()
+  let max_blk = 65535
+  let mut pos = 0
+  if n == 0 {
+    out.push(if is_last { b'\x01' } else { b'\x00' })
+    out.push(b'\x00')
+    out.push(b'\x00')
+    out.push(b'\xFF')
+    out.push(b'\xFF')
+  } else {
+    while pos < n {
+      let rem = n - pos
+      let blk_len = if rem < max_blk { rem } else { max_blk }
+      let final_here = is_last && pos + blk_len >= n
+      out.push(if final_here { b'\x01' } else { b'\x00' })
+      let nlen = blk_len ^ 0xFFFF
+      out.push((blk_len & 0xFF).to_byte())
+      out.push(((blk_len >> 8) & 0xFF).to_byte())
+      out.push((nlen & 0xFF).to_byte())
+      out.push(((nlen >> 8) & 0xFF).to_byte())
+      for i in 0..<blk_len {
+        out.push(src[pos + i])
+      }
+      pos += blk_len
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn build_local_deflate_tables() -> #(
+  lb : FixedArray[Int32],
+  le : FixedArray[Int32],
+  db : FixedArray[Int32],
+  de : FixedArray[Int32],
+) {
+  let lb = FixedArray::make(29, 0)
+  let le = FixedArray::make(29, 0)
+  let mut cur_len = 3
+  for i in 0..<28 {
+    let eb = if i < 8 { 0 } else { (i - 4) / 4 }
+    lb[i] = cur_len
+    le[i] = eb
+    cur_len += 1 << eb
+  }
+  lb[28] = 258
+  le[28] = 0
+  let db = FixedArray::make(30, 0)
+  let de = FixedArray::make(30, 0)
+  let mut cur_dist = 1
+  for i in 0..<30 {
+    let eb = if i < 4 { 0 } else { (i - 2) / 2 }
+    db[i] = cur_dist
+    de[i] = eb
+    cur_dist += 1 << eb
+  }
+  #(lb~, le~, db~, de~)
+}
+
+///|
+/// Encodes a single DEFLATE chunk with optional 32 KiB sliding-window `dict`
+/// prefix using strictly thread-local tables and hash chains.
+fn encode_deflate_chunk_local(
+  src : BytesView,
+  dict : BytesView,
+  level : Int32,
+  is_last : Bool,
+) -> Bytes {
+  let src_len = src.length()
+  if src_len == 0 {
+    return encode_stored_chunk_local(src, is_last)
+  }
+  if level <= 0 {
+    return encode_stored_chunk_local(src, is_last)
+  }
+  let #(lb~, le~, db~, de~) = build_local_deflate_tables()
+  let raw_dict = dict.length()
+  let dict_len = if raw_dict > 32768 { 32768 } else { raw_dict }
+  let dict_start = raw_dict - dict_len
+  let total = dict_len + src_len
+  let buf = FixedArray::make(total, b'\x00')
+  for i in 0..<dict_len {
+    buf[i] = dict[dict_start + i]
+  }
+  for i in 0..<src_len {
+    buf[dict_len + i] = src[i]
+  }
+  let hash_size = 32768
+  let hash_mask = hash_size - 1
+  let head = FixedArray::make(hash_size, -1)
+  let prev = FixedArray::make(total, -1)
+  let max_steps = if level <= 1 {
+    2
+  } else if level <= 3 {
+    8
+  } else if level <= 6 { 24 } else { 64 }
+  let mut dp = 0
+  while dp + 2 < dict_len {
+    let h = (((buf[dp].to_int() << 10) ^ (buf[dp + 1].to_int() << 5) ^
+      buf[dp + 2].to_int()) *
+      0x9E37) &
+      hash_mask
+    prev[dp] = head[h]
+    head[h] = dp
+    dp += 1
+  }
+  given bw : LocalBitWriter = LocalBitWriter::new()
+  write_lsb(if is_last { 1U } else { 0U }, 1)
+  write_lsb(1U, 2)
+  let mut pos = dict_len
+  while pos < total {
+    let mut best_len = 0
+    let mut best_dist = 0
+    if pos + 2 < total {
+      let h = (((buf[pos].to_int() << 10) ^ (buf[pos + 1].to_int() << 5) ^
+        buf[pos + 2].to_int()) *
+        0x9E37) &
+        hash_mask
+      let mut cand = head[h]
+      prev[pos] = cand
+      head[h] = pos
+      let max_match = if total - pos > 258 { 258 } else { total - pos }
+      let mut steps = 0
+      while cand >= 0 && pos - cand <= 32768 && steps < max_steps {
+        if buf[cand + best_len] == buf[pos + best_len] {
+          let mut ml = 0
+          while ml < max_match && buf[cand + ml] == buf[pos + ml] {
+            ml += 1
+          }
+          if ml >= 3 && ml > best_len {
+            best_len = ml
+            best_dist = pos - cand
+            if best_len == max_match {
+              break
+            }
+          }
+        }
+        cand = prev[cand]
+        steps += 1
+      }
+    }
+    if best_len >= 3 {
+      local_write_match(best_len, best_dist, lb, le, db, de)
+      for k in 1..<best_len {
+        let p = pos + k
+        if p + 2 < total {
+          let h = (((buf[p].to_int() << 10) ^ (buf[p + 1].to_int() << 5) ^
+            buf[p + 2].to_int()) *
+            0x9E37) &
+            hash_mask
+          prev[p] = head[h]
+          head[h] = p
+        }
+      }
+      pos += best_len
+    } else {
+      local_write_fixed_lit(buf[pos].to_int())
+      pos += 1
+    }
+  }
+  local_write_fixed_lit(256)
+  if is_last {
+    align_bw_byte()
+  } else {
+    write_lsb(0U, 1)
+    write_lsb(0U, 2)
+    align_bw_byte()
+    bw.out.push(b'\x00')
+    bw.out.push(b'\x00')
+    bw.out.push(b'\xFF')
+    bw.out.push(b'\xFF')
+  }
+  if bw.out.length() >= src_len + 10 {
+    return encode_stored_chunk_local(src, is_last)
+  }
+  Bytes::from_array(bw.out)
+}

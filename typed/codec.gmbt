@@ -1,0 +1,919 @@
+///|
+/// Ambient decompression output budget threaded implicitly via `using`/`given`
+/// across typed codec calls and multi-stage pipelines.
+#derive(Eq, Debug)
+pub(all) struct OutputBudget {
+  max_output_bytes : Int32
+}
+
+///|
+pub fn OutputBudget::default() -> OutputBudget {
+  { max_output_bytes: @compress.DEFAULT_MAX_OUTPUT_BYTES, }
+}
+
+///|
+pub fn OutputBudget::new(max_output_bytes : Int32) -> OutputBudget {
+  { max_output_bytes, }
+}
+
+///|
+/// Associated-type compression codec abstraction lowered with zero
+/// virtualization via `#graft.monomorph`.
+pub(open) trait Codec {
+  type Header
+  type Options
+  fn name(self : Self) -> String
+  fn default_options(self : Self) -> Self::Options
+  fn encode(self : Self, data : BytesView, opts : Self::Options) -> Bytes
+  fn decode(
+    self : Self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError
+  fn inspect_header(
+    self : Self,
+    data : BytesView,
+  ) -> Self::Header raise @compress.CompressError
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct IdentityHeader {
+  byte_len : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct IdentityOptions {
+  tag : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct IdentityCodec {}
+
+///|
+pub fn IdentityCodec::name(_self : IdentityCodec) -> String {
+  "identity"
+}
+
+///|
+pub fn IdentityCodec::default_options(
+  _self : IdentityCodec,
+) -> IdentityOptions {
+  { tag: 0, }
+}
+
+///|
+pub fn IdentityCodec::encode(
+  _self : IdentityCodec,
+  data : BytesView,
+  _opts : IdentityOptions,
+) -> Bytes {
+  data.to_owned()
+}
+
+///|
+pub fn IdentityCodec::decode(
+  _self : IdentityCodec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  if data.length() > max_output_bytes {
+    raise @compress.CompressError::output_limit_exceeded(
+      limit=max_output_bytes,
+      observed=data.length(),
+    )
+  }
+  data.to_owned()
+}
+
+///|
+pub fn IdentityCodec::inspect_header(
+  _self : IdentityCodec,
+  data : BytesView,
+) -> IdentityHeader raise @compress.CompressError {
+  if data.length() < 0 {
+    raise @compress.CompressError::invalid_argument("identity: negative length")
+  }
+  { byte_len: data.length(), }
+}
+
+///|
+pub impl Codec for IdentityCodec {
+  type Header = IdentityHeader
+  type Options = IdentityOptions
+
+  fn name(self) -> String {
+    IdentityCodec::name(self)
+  }
+
+  fn default_options(self) -> IdentityOptions {
+    IdentityCodec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : IdentityOptions) -> Bytes {
+    IdentityCodec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    IdentityCodec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> IdentityHeader raise @compress.CompressError {
+    IdentityCodec::inspect_header(self, data)
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct FlateHeader {
+  final_block : Bool
+  block_type : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct FlateOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct FlateCodec {}
+
+///|
+pub fn FlateCodec::name(_self : FlateCodec) -> String {
+  "flate"
+}
+
+///|
+pub fn FlateCodec::default_options(_self : FlateCodec) -> FlateOptions {
+  { strategy: @compress.Strategy::default(), fast_store: false, }
+}
+
+///|
+pub fn FlateCodec::encode(
+  _self : FlateCodec,
+  data : BytesView,
+  opts : FlateOptions,
+) -> Bytes {
+  @flate.compress(data, strategy=opts.strategy, fast_store=opts.fast_store)
+}
+
+///|
+pub fn FlateCodec::decode(
+  _self : FlateCodec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  @flate.decompress(data, max_output_bytes~)
+}
+
+///|
+pub fn FlateCodec::inspect_header(
+  _self : FlateCodec,
+  data : BytesView,
+) -> FlateHeader raise @compress.CompressError {
+  if data.length() < 1 {
+    raise @compress.CompressError::truncated("flate: empty bitstream")
+  }
+  let b0 = data[0].to_int()
+  let btype = (b0 >> 1) & 0x03
+  if btype == 3 {
+    raise @compress.CompressError::invalid_stream(
+      "flate: reserved block type 3",
+    )
+  }
+  { final_block: (b0 & 1) != 0, block_type: btype, }
+}
+
+///|
+pub impl Codec for FlateCodec {
+  type Header = FlateHeader
+  type Options = FlateOptions
+
+  fn name(self) -> String {
+    FlateCodec::name(self)
+  }
+
+  fn default_options(self) -> FlateOptions {
+    FlateCodec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : FlateOptions) -> Bytes {
+    FlateCodec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    FlateCodec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> FlateHeader raise @compress.CompressError {
+    FlateCodec::inspect_header(self, data)
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZlibHeader {
+  comp_method : Int32
+  window_bits : Int32
+  has_dict : Bool
+  level_hint : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZlibOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZlibCodec {}
+
+///|
+pub fn ZlibCodec::name(_self : ZlibCodec) -> String {
+  "zlib"
+}
+
+///|
+pub fn ZlibCodec::default_options(_self : ZlibCodec) -> ZlibOptions {
+  { strategy: @compress.Strategy::default(), fast_store: false, }
+}
+
+///|
+pub fn ZlibCodec::encode(
+  _self : ZlibCodec,
+  data : BytesView,
+  opts : ZlibOptions,
+) -> Bytes {
+  @zlib.compress(data, strategy=opts.strategy, fast_store=opts.fast_store)
+}
+
+///|
+pub fn ZlibCodec::decode(
+  _self : ZlibCodec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  @zlib.decompress(data, max_output_bytes~)
+}
+
+///|
+pub fn ZlibCodec::inspect_header(
+  _self : ZlibCodec,
+  data : BytesView,
+) -> ZlibHeader raise @compress.CompressError {
+  if data.length() < 2 {
+    raise @compress.CompressError::truncated("zlib: header truncated")
+  }
+  let cmf = data[0].to_int()
+  let flg = data[1].to_int()
+  if ((cmf << 8) | flg) % 31 != 0 {
+    raise @compress.CompressError::invalid_header(
+      "zlib: header check bits failed",
+    )
+  }
+  let comp_method : Int32 = cmf & 15
+  let cinfo : Int32 = (cmf >> 4) & 15
+  if comp_method != 8 || cinfo > 7 {
+    raise @compress.CompressError::invalid_header(
+      "zlib: unsupported method or window size",
+    )
+  }
+  {
+    comp_method,
+    window_bits: cinfo + 8,
+    has_dict: (flg & 0x20) != 0,
+    level_hint: (flg >> 6) & 0x03,
+  }
+}
+
+///|
+pub impl Codec for ZlibCodec {
+  type Header = ZlibHeader
+  type Options = ZlibOptions
+
+  fn name(self) -> String {
+    ZlibCodec::name(self)
+  }
+
+  fn default_options(self) -> ZlibOptions {
+    ZlibCodec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : ZlibOptions) -> Bytes {
+    ZlibCodec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    ZlibCodec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> ZlibHeader raise @compress.CompressError {
+    ZlibCodec::inspect_header(self, data)
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct GzipHeader {
+  comp_method : Int32
+  flags : Int32
+  mtime : UInt32
+  extra_flags : Int32
+  os : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct GzipOptions {
+  strategy : @compress.Strategy
+  fast_store : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct GzipCodec {}
+
+///|
+pub fn GzipCodec::name(_self : GzipCodec) -> String {
+  "gzip"
+}
+
+///|
+pub fn GzipCodec::default_options(_self : GzipCodec) -> GzipOptions {
+  { strategy: @compress.Strategy::default(), fast_store: false, }
+}
+
+///|
+pub fn GzipCodec::encode(
+  _self : GzipCodec,
+  data : BytesView,
+  opts : GzipOptions,
+) -> Bytes {
+  @gzip.compress(data, strategy=opts.strategy, fast_store=opts.fast_store)
+}
+
+///|
+pub fn GzipCodec::decode(
+  _self : GzipCodec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  @gzip.decompress(data, max_output_bytes~)
+}
+
+///|
+pub fn GzipCodec::inspect_header(
+  _self : GzipCodec,
+  data : BytesView,
+) -> GzipHeader raise @compress.CompressError {
+  if data.length() < 10 {
+    raise @compress.CompressError::truncated("gzip: header truncated")
+  }
+  if !@gzip.is_gzip(data) {
+    raise @compress.CompressError::invalid_header("gzip: bad magic bytes")
+  }
+  let comp_method = data[2].to_int()
+  if comp_method != 8 {
+    raise @compress.CompressError::invalid_header(
+      "gzip: unsupported compression method \{comp_method}",
+    )
+  }
+  let flags = data[3].to_int()
+  if (flags & 0xE0) != 0 {
+    raise @compress.CompressError::invalid_header(
+      "gzip: reserved header flags set",
+    )
+  }
+  let mtime : UInt32 = data[4].to_uint() | (data[5].to_uint() << 8) |
+    (data[6].to_uint() << 16) |
+    (data[7].to_uint() << 24)
+  {
+    comp_method,
+    flags,
+    mtime,
+    extra_flags: data[8].to_int(),
+    os: data[9].to_int(),
+  }
+}
+
+///|
+pub impl Codec for GzipCodec {
+  type Header = GzipHeader
+  type Options = GzipOptions
+
+  fn name(self) -> String {
+    GzipCodec::name(self)
+  }
+
+  fn default_options(self) -> GzipOptions {
+    GzipCodec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : GzipOptions) -> Bytes {
+    GzipCodec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    GzipCodec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> GzipHeader raise @compress.CompressError {
+    GzipCodec::inspect_header(self, data)
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Lz4Header {
+  block_max_bytes : Int32
+  block_independent : Bool
+  block_checksum : Bool
+  content_checksum : Bool
+  content_size : UInt64?
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Lz4Options {
+  frame : @lz4.FrameOptions
+  level : Int32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct Lz4Codec {}
+
+///|
+fn read_le_u32_v(data : BytesView, off : Int32) -> UInt32 {
+  data[off].to_uint() | (data[off + 1].to_uint() << 8) |
+    (data[off + 2].to_uint() << 16) |
+    (data[off + 3].to_uint() << 24)
+}
+
+///|
+fn read_le_u64_v(data : BytesView, off : Int32) -> UInt64 {
+  read_le_u32_v(data, off).to_uint64() |
+    (read_le_u32_v(data, off + 4).to_uint64() << 32)
+}
+
+///|
+pub fn Lz4Codec::name(_self : Lz4Codec) -> String {
+  "lz4"
+}
+
+///|
+pub fn Lz4Codec::default_options(_self : Lz4Codec) -> Lz4Options {
+  { frame: @lz4.FrameOptions::default(), level: 1, }
+}
+
+///|
+pub fn Lz4Codec::encode(
+  _self : Lz4Codec,
+  data : BytesView,
+  opts : Lz4Options,
+) -> Bytes {
+  @lz4.compress(data, options=opts.frame, level=opts.level)
+}
+
+///|
+pub fn Lz4Codec::decode(
+  _self : Lz4Codec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  @lz4.decompress(data, max_output_bytes~)
+}
+
+///|
+pub fn Lz4Codec::inspect_header(
+  _self : Lz4Codec,
+  data : BytesView,
+) -> Lz4Header raise @compress.CompressError {
+  if data.length() < 7 {
+    raise @compress.CompressError::truncated("lz4: frame header truncated")
+  }
+  let magic = read_le_u32_v(data, 0)
+  if magic != @lz4.LZ4_FRAME_MAGIC {
+    raise @compress.CompressError::invalid_header("lz4: bad frame magic")
+  }
+  let flg = data[4].to_int()
+  let bd = data[5].to_int()
+  if ((flg >> 6) & 0x03) != 1 {
+    raise @compress.CompressError::invalid_header("lz4: unsupported version")
+  }
+  if (flg & 0x02) != 0 {
+    raise @compress.CompressError::invalid_header("lz4: reserved FLG bit set")
+  }
+  if (bd & 0x8F) != 0 {
+    raise @compress.CompressError::invalid_header("lz4: reserved BD bits set")
+  }
+  let block_max_bytes = match (bd >> 4) & 0x07 {
+    4 => 65536
+    5 => 262144
+    6 => 1048576
+    7 => 4194304
+    _ =>
+      raise @compress.CompressError::invalid_header(
+        "lz4: invalid block size id",
+      )
+  }
+  let has_csize = (flg & 0x08) != 0
+  let has_dict = (flg & 0x01) != 0
+  let mut pos = 6
+  let content_size : UInt64? = if has_csize {
+    if pos + 8 > data.length() {
+      raise @compress.CompressError::truncated("lz4: content size truncated")
+    }
+    let v = read_le_u64_v(data, pos)
+    pos += 8
+    Some(v)
+  } else {
+    None
+  }
+  if has_dict {
+    if pos + 4 > data.length() {
+      raise @compress.CompressError::truncated("lz4: dict id truncated")
+    }
+    pos += 4
+  }
+  if pos >= data.length() {
+    raise @compress.CompressError::truncated("lz4: missing header checksum")
+  }
+  let expected_hc = ((@checksum.xxh32(data[4:pos], seed=0U) >> 8) &
+    0xFFU).reinterpret_as_int()
+  let actual_hc = data[pos].to_int()
+  if expected_hc != actual_hc {
+    raise @compress.CompressError::checksum_mismatch(
+      "lz4 header: expected \{expected_hc}, actual \{actual_hc}",
+    )
+  }
+  {
+    block_max_bytes,
+    block_independent: (flg & 0x20) != 0,
+    block_checksum: (flg & 0x10) != 0,
+    content_checksum: (flg & 0x04) != 0,
+    content_size,
+  }
+}
+
+///|
+pub impl Codec for Lz4Codec {
+  type Header = Lz4Header
+  type Options = Lz4Options
+
+  fn name(self) -> String {
+    Lz4Codec::name(self)
+  }
+
+  fn default_options(self) -> Lz4Options {
+    Lz4Codec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : Lz4Options) -> Bytes {
+    Lz4Codec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    Lz4Codec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> Lz4Header raise @compress.CompressError {
+    Lz4Codec::inspect_header(self, data)
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZstdHeader {
+  window_bytes : Int32
+  single_segment : Bool
+  content_checksum : Bool
+  dict_id : UInt32?
+  content_size : UInt64?
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZstdOptions {
+  level : Int32
+  content_checksum : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ZstdCodec {}
+
+///|
+pub fn ZstdCodec::name(_self : ZstdCodec) -> String {
+  "zstd"
+}
+
+///|
+pub fn ZstdCodec::default_options(_self : ZstdCodec) -> ZstdOptions {
+  { level: 3, content_checksum: false, }
+}
+
+///|
+pub fn ZstdCodec::encode(
+  _self : ZstdCodec,
+  data : BytesView,
+  opts : ZstdOptions,
+) -> Bytes {
+  @zstd.compress(data, level=opts.level, content_checksum=opts.content_checksum)
+}
+
+///|
+pub fn ZstdCodec::decode(
+  _self : ZstdCodec,
+  data : BytesView,
+  max_output_bytes : Int32,
+) -> Bytes raise @compress.CompressError {
+  @zstd.decompress(data, max_output_bytes~)
+}
+
+///|
+pub fn ZstdCodec::inspect_header(
+  _self : ZstdCodec,
+  data : BytesView,
+) -> ZstdHeader raise @compress.CompressError {
+  if data.length() < 5 {
+    raise @compress.CompressError::truncated("zstd: frame header truncated")
+  }
+  let magic = read_le_u32_v(data, 0)
+  if magic != @zstd.ZSTD_FRAME_MAGIC {
+    raise @compress.CompressError::invalid_header("zstd: bad frame magic")
+  }
+  let fhd = data[4].to_int()
+  if (fhd & 0x08) != 0 {
+    raise @compress.CompressError::invalid_header("zstd: reserved bit set")
+  }
+  let fcs_flag = (fhd >> 6) & 0x03
+  let single_segment = (fhd & 0x20) != 0
+  let content_checksum = (fhd & 0x04) != 0
+  let dict_flag = fhd & 0x03
+  let mut pos = 5
+  let mut window_bytes = 0
+  if !single_segment {
+    if pos >= data.length() {
+      raise @compress.CompressError::truncated(
+        "zstd: window descriptor truncated",
+      )
+    }
+    let wd = data[pos].to_int()
+    pos += 1
+    let exp = (wd >> 3) & 0x1F
+    let mant = wd & 0x07
+    let base = 1L << (10 + exp)
+    let win64 = base + (base >> 3) * mant.to_int64()
+    window_bytes = clamp_window_i64(win64)
+  }
+  let dict_id : UInt32? = match dict_flag {
+    0 => None
+    1 => {
+      if pos + 1 > data.length() {
+        raise @compress.CompressError::truncated("zstd: dict id truncated")
+      }
+      let v = data[pos].to_uint()
+      pos += 1
+      Some(v)
+    }
+    2 => {
+      if pos + 2 > data.length() {
+        raise @compress.CompressError::truncated("zstd: dict id truncated")
+      }
+      let v : UInt32 = data[pos].to_uint() | (data[pos + 1].to_uint() << 8)
+      pos += 2
+      Some(v)
+    }
+    _ => {
+      if pos + 4 > data.length() {
+        raise @compress.CompressError::truncated("zstd: dict id truncated")
+      }
+      let v = read_le_u32_v(data, pos)
+      pos += 4
+      Some(v)
+    }
+  }
+  let content_size : UInt64? = match fcs_flag {
+    0 =>
+      if single_segment {
+        if pos + 1 > data.length() {
+          raise @compress.CompressError::truncated("zstd: fcs truncated")
+        }
+        let v = data[pos].to_uint64()
+        if window_bytes == 0 {
+          window_bytes = clamp_window_u64(v)
+        }
+        Some(v)
+      } else {
+        None
+      }
+    1 => {
+      if pos + 2 > data.length() {
+        raise @compress.CompressError::truncated("zstd: fcs truncated")
+      }
+      let v : UInt64 = (data[pos].to_uint64() |
+        (data[pos + 1].to_uint64() << 8)) +
+        256UL
+      if single_segment {
+        window_bytes = clamp_window_u64(v)
+      }
+      Some(v)
+    }
+    2 => {
+      if pos + 4 > data.length() {
+        raise @compress.CompressError::truncated("zstd: fcs truncated")
+      }
+      let v = read_le_u32_v(data, pos).to_uint64()
+      if single_segment {
+        window_bytes = clamp_window_u64(v)
+      }
+      Some(v)
+    }
+    _ => {
+      if pos + 8 > data.length() {
+        raise @compress.CompressError::truncated("zstd: fcs truncated")
+      }
+      let v = read_le_u64_v(data, pos)
+      if single_segment {
+        window_bytes = clamp_window_u64(v)
+      }
+      Some(v)
+    }
+  }
+  { window_bytes, single_segment, content_checksum, dict_id, content_size, }
+}
+
+///|
+pub impl Codec for ZstdCodec {
+  type Header = ZstdHeader
+  type Options = ZstdOptions
+
+  fn name(self) -> String {
+    ZstdCodec::name(self)
+  }
+
+  fn default_options(self) -> ZstdOptions {
+    ZstdCodec::default_options(self)
+  }
+
+  fn encode(self, data : BytesView, opts : ZstdOptions) -> Bytes {
+    ZstdCodec::encode(self, data, opts)
+  }
+
+  fn decode(
+    self,
+    data : BytesView,
+    max_output_bytes : Int32,
+  ) -> Bytes raise @compress.CompressError {
+    ZstdCodec::decode(self, data, max_output_bytes)
+  }
+
+  fn inspect_header(
+    self,
+    data : BytesView,
+  ) -> ZstdHeader raise @compress.CompressError {
+    ZstdCodec::inspect_header(self, data)
+  }
+}
+
+///|
+fn clamp_window_i64(v : Int64) -> Int32 {
+  if v > 2147483647L {
+    2147483647
+  } else if v < 0L { 0 } else { v.to_int() }
+}
+
+///|
+fn clamp_window_u64(v : UInt64) -> Int32 {
+  if v > 2147483647UL {
+    2147483647
+  } else {
+    v.to_int()
+  }
+}
+
+///|
+/// Computes CRC-32 IEEE checksum over `data` (used by `encode_envelope` so
+/// cross-package callers do not require `@checksum` in scope).
+pub fn crc32_bytes(data : BytesView) -> UInt32 {
+  @checksum.crc32(data)
+}
+
+///|
+/// Zero-virtualization codec compression with explicit typed options `C::Options`.
+#graft.monomorph
+pub fn[C : Codec] compress_with(
+  codec : C,
+  data : BytesView,
+  opts : C::Options,
+) -> Bytes {
+  codec.encode(data, opts)
+}
+
+///|
+/// Zero-virtualization codec compression using `C::default_options`.
+#graft.monomorph
+pub fn[C : Codec] compress_default(codec : C, data : BytesView) -> Bytes {
+  let opts = codec.default_options()
+  codec.encode(data, opts)
+}
+
+///|
+/// Zero-virtualization codec decompression guarded by ambient `OutputBudget`.
+#graft.monomorph
+pub fn[C : Codec] decompress_with(codec : C, data : BytesView) using (
+  budget : OutputBudget,
+) -> Bytes raise @compress.CompressError {
+  codec.decode(data, budget.max_output_bytes)
+}
+
+///|
+/// Zero-virtualization frame header inspection returning `C::Header`.
+#graft.monomorph
+pub fn[C : Codec] inspect_with(
+  codec : C,
+  data : BytesView,
+) -> C::Header raise @compress.CompressError {
+  codec.inspect_header(data)
+}
+
+///|
+/// Compresses `data` and returns a structured NamedTuple envelope carrying
+/// the codec name, parsed `C::Header`, compressed payload, and raw CRC-32.
+#graft.monomorph
+pub fn[C : Codec] encode_envelope(
+  codec : C,
+  data : BytesView,
+  opts : C::Options,
+) -> #(
+  codec : String,
+  header : C::Header,
+  payload : Bytes,
+  crc32 : UInt32,
+) raise @compress.CompressError {
+  let payload = codec.encode(data, opts)
+  let header = codec.inspect_header(payload[:])
+  let crc = crc32_bytes(data)
+  #(codec = codec.name(), header = header, payload = payload, crc32 = crc)
+}
+
+///|
+/// Specialized compress-inspect-decompress roundtrip helper verified against
+/// the ambient `OutputBudget`.
+#graft.monomorph
+pub fn[C : Codec] roundtrip_verified(codec : C, data : BytesView) using (
+  budget : OutputBudget,
+) -> #(
+  header : C::Header,
+  compressed_len : Int32,
+  restored : Bytes,
+) raise @compress.CompressError {
+  let opts = codec.default_options()
+  let compressed = codec.encode(data, opts)
+  let header = codec.inspect_header(compressed[:])
+  let restored = codec.decode(compressed[:], budget.max_output_bytes)
+  #(header = header, compressed_len = compressed.length(), restored = restored)
+}

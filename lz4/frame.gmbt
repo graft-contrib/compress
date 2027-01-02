@@ -1,0 +1,383 @@
+///|
+pub const LZ4_FRAME_MAGIC : UInt32 = 0x184D2204U
+
+///|
+const LZ4_SKIPPABLE_MAGIC_BASE : UInt32 = 0x184D2A50U
+
+///|
+const LZ4_SKIPPABLE_MAGIC_MASK : UInt32 = 0xFFFFFFF0U
+
+///|
+/// Maximum uncompressed block size allowed in an LZ4 Frame (v1.6.4 BD byte).
+#derive(Eq, Debug)
+pub(all) enum BlockMaxSize {
+  Max64KB
+  Max256KB
+  Max1MB
+  Max4MB
+}
+
+///|
+pub fn BlockMaxSize::bytes(self : BlockMaxSize) -> Int32 {
+  match self {
+    Max64KB => 65536
+    Max256KB => 262144
+    Max1MB => 1048576
+    Max4MB => 4194304
+  }
+}
+
+///|
+fn BlockMaxSize::bd_byte(self : BlockMaxSize) -> Byte {
+  match self {
+    Max64KB => 0x40
+    Max256KB => 0x50
+    Max1MB => 0x60
+    Max4MB => 0x70
+  }
+}
+
+///|
+fn block_max_size_from_bd(bd : Int32) -> BlockMaxSize? {
+  if (bd & 0x8F) != 0 {
+    return None
+  }
+  match (bd >> 4) & 0x07 {
+    4 => Some(Max64KB)
+    5 => Some(Max256KB)
+    6 => Some(Max1MB)
+    7 => Some(Max4MB)
+    _ => None
+  }
+}
+
+///|
+/// Encoding options for LZ4 Frame Format v1.6.4.
+#derive(Eq, Debug)
+pub(all) struct FrameOptions {
+  block_max_size : BlockMaxSize
+  block_independent : Bool
+  block_checksum : Bool
+  content_checksum : Bool
+  content_size : Bool
+}
+
+///|
+pub fn FrameOptions::default() -> FrameOptions {
+  {
+    block_max_size: .Max256KB,
+    block_independent: true,
+    block_checksum: false,
+    content_checksum: true,
+    content_size: true,
+  }
+}
+
+///|
+/// Writes the LZ4 Frame v1.6.4 header into `out` and returns the header checksum byte.
+pub fn write_frame_header(
+  out : Array[Byte],
+  options : FrameOptions,
+  total_len : Int32,
+) -> Unit {
+  push_le_u32(out, LZ4_FRAME_MAGIC)
+  let mut flg = 0x40
+  if options.block_independent {
+    flg = flg | 0x20
+  }
+  if options.block_checksum {
+    flg = flg | 0x10
+  }
+  if options.content_size {
+    flg = flg | 0x08
+  }
+  if options.content_checksum {
+    flg = flg | 0x04
+  }
+  let hdr_start = out.length()
+  out.push(flg.to_byte())
+  out.push(options.block_max_size.bd_byte())
+  if options.content_size {
+    push_le_u64(out, total_len.to_uint64())
+  }
+  let hdr_bytes : Array[Byte] = []
+  for i in hdr_start..<out.length() {
+    hdr_bytes.push(out[i])
+  }
+  let hc = ((@checksum.xxh32(Bytes::from_array(hdr_bytes)[:], seed=0U) >> 8) &
+    0xFFU).reinterpret_as_int()
+  out.push(hc.to_byte())
+}
+
+///|
+/// Compresses `data` into a standard LZ4 Frame Format v1.6.4 stream.
+/// Levels `< 3` use fast hashing; `3..=9` use LZ4-HC; `10..=12` use optimal DP.
+pub fn compress(
+  data : BytesView,
+  options~ : FrameOptions = FrameOptions::default(),
+  level~ : Int32 = 0,
+) -> Bytes {
+  let total = data.length()
+  let out : Array[Byte] = []
+  write_frame_header(out, options, total)
+  let max_blk = options.block_max_size.bytes()
+  let mut pos = 0
+  while pos < total {
+    let rem = total - pos
+    let blk_len = if rem < max_blk { rem } else { max_blk }
+    let blk = data[pos:pos + blk_len]
+    let comp = if options.block_independent || pos == 0 {
+      compress_block_level(b"" [:], blk, level)
+    } else {
+      let dict_start = if pos > LZ4_MAX_DISTANCE {
+        pos - LZ4_MAX_DISTANCE
+      } else {
+        0
+      }
+      compress_block_level(data[dict_start:pos], blk, level)
+    }
+    if comp.length() < blk_len {
+      push_le_u32(out, comp.length().reinterpret_as_uint())
+      for b in comp {
+        out.push(b)
+      }
+      if options.block_checksum {
+        push_le_u32(out, @checksum.xxh32(comp[:], seed=0U))
+      }
+    } else {
+      push_le_u32(out, blk_len.reinterpret_as_uint() | 0x80000000U)
+      for b in blk {
+        out.push(b)
+      }
+      if options.block_checksum {
+        push_le_u32(out, @checksum.xxh32(blk, seed=0U))
+      }
+    }
+    pos += blk_len
+  }
+  push_le_u32(out, 0U)
+  if options.content_checksum {
+    push_le_u32(out, @checksum.xxh32(data, seed=0U))
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn parse_lz4_frame_header(data : BytesView, start_pos : Int32) -> #(
+  block_indep : Bool,
+  has_block_csum : Bool,
+  has_content_csum : Bool,
+  max_blk : Int32,
+  expected_size : UInt64?,
+  next_pos : Int32,
+) raise @compress.CompressError {
+  let n = data.length()
+  let hdr_start = start_pos
+  let mut pos = start_pos
+  guard pos + 2 <= n else {
+    raise @compress.CompressError::truncated("lz4: truncated frame header")
+  }
+  let flg = data[pos].to_int()
+  let bd = data[pos + 1].to_int()
+  pos += 2
+  guard ((flg >> 6) & 0x03) == 1 else {
+    raise @compress.CompressError::invalid_header(
+      "lz4: unsupported frame version",
+    )
+  }
+  guard (flg & 0x02) == 0 else {
+    raise @compress.CompressError::invalid_header("lz4: reserved FLG bit set")
+  }
+  let block_indep = (flg & 0x20) != 0
+  let has_block_csum = (flg & 0x10) != 0
+  let has_content_size = (flg & 0x08) != 0
+  let has_content_csum = (flg & 0x04) != 0
+  let has_dict_id = (flg & 0x01) != 0
+  guard block_max_size_from_bd(bd) is Some(max_blk_enum) else {
+    raise @compress.CompressError::invalid_header("lz4: invalid BD byte")
+  }
+  let max_blk = max_blk_enum.bytes()
+  let mut expected_size : UInt64? = None
+  if has_content_size {
+    guard pos + 8 <= n else {
+      raise @compress.CompressError::truncated("lz4: truncated content size")
+    }
+    expected_size = Some(read_le_u64_f(data, pos))
+    pos += 8
+  }
+  if has_dict_id {
+    guard pos + 4 <= n else {
+      raise @compress.CompressError::truncated("lz4: truncated dict id")
+    }
+    let dict_id = read_le_u32_f(data, pos)
+    pos += 4
+    if dict_id != 0U {
+      raise @compress.CompressError::unsupported(
+        "lz4: external preset dictionary not supported",
+      )
+    }
+  }
+  guard pos < n else {
+    raise @compress.CompressError::truncated("lz4: missing header checksum")
+  }
+  let expected_hc = ((@checksum.xxh32(data[hdr_start:pos], seed=0U) >> 8) &
+    0xFFU).reinterpret_as_int()
+  let actual_hc = data[pos].to_int()
+  pos += 1
+  guard expected_hc == actual_hc else {
+    raise @compress.CompressError::checksum_mismatch(
+      "lz4 header: expected \{expected_hc}, actual \{actual_hc}",
+    )
+  }
+  #(
+    block_indep~,
+    has_block_csum~,
+    has_content_csum~,
+    max_blk~,
+    expected_size~,
+    next_pos = pos,
+  )
+}
+
+///|
+/// Decompresses an LZ4 Frame Format v1.6.4 stream (including concatenated frames
+/// and skippable frames).
+pub fn decompress(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  guard max_output_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument(
+      "lz4: negative max_output_bytes",
+    )
+  }
+  let n = data.length()
+  guard n >= 4 else {
+    raise @compress.CompressError::truncated("lz4: input shorter than magic")
+  }
+  let all_out : Array[Byte] = []
+  let mut pos = 0
+  while pos < n {
+    guard pos + 4 <= n else {
+      raise @compress.CompressError::truncated("lz4: truncated frame magic")
+    }
+    let magic = read_le_u32_f(data, pos)
+    pos += 4
+    if (magic & LZ4_SKIPPABLE_MAGIC_MASK) == LZ4_SKIPPABLE_MAGIC_BASE {
+      guard pos + 4 <= n else {
+        raise @compress.CompressError::truncated(
+          "lz4: truncated skippable frame size",
+        )
+      }
+      let skip_len = read_le_u32_f(data, pos).to_uint64()
+      pos += 4
+      guard skip_len <= (n - pos).to_uint64() else {
+        raise @compress.CompressError::truncated(
+          "lz4: truncated skippable frame payload",
+        )
+      }
+      pos += skip_len.to_int()
+      continue
+    }
+    guard magic == LZ4_FRAME_MAGIC else {
+      raise @compress.CompressError::invalid_header("lz4: bad frame magic")
+    }
+    let #(
+      block_indep~,
+      has_block_csum~,
+      has_content_csum~,
+      max_blk~,
+      expected_size~,
+      next_pos~,
+    ) = parse_lz4_frame_header(data, pos)
+    pos = next_pos
+
+    let frame_start_out = all_out.length()
+    let content_hash = @checksum.Xxh32::new(seed=0U)
+    while true {
+      guard pos + 4 <= n else {
+        raise @compress.CompressError::truncated("lz4: truncated block size")
+      }
+      let raw_size = read_le_u32_f(data, pos)
+      pos += 4
+      if raw_size == 0U {
+        break
+      }
+      let is_uncompressed = (raw_size & 0x80000000U) != 0U
+      let blk_bytes_u = raw_size & 0x7FFFFFFFU
+      guard blk_bytes_u <= (n - pos).reinterpret_as_uint() else {
+        raise @compress.CompressError::truncated("lz4: truncated block payload")
+      }
+      let blk_bytes = blk_bytes_u.reinterpret_as_int()
+      let blk_view = data[pos:pos + blk_bytes]
+      pos += blk_bytes
+      if has_block_csum {
+        guard pos + 4 <= n else {
+          raise @compress.CompressError::truncated(
+            "lz4: truncated block checksum",
+          )
+        }
+        let exp_bc = read_le_u32_f(data, pos)
+        pos += 4
+        let act_bc = @checksum.xxh32(blk_view, seed=0U)
+        guard exp_bc == act_bc else {
+          raise @compress.CompressError::checksum_mismatch(
+            "lz4 block: expected \{exp_bc}, actual \{act_bc}",
+          )
+        }
+      }
+      let before_blk = all_out.length()
+      let rem_budget = max_output_bytes - before_blk
+      let blk_budget = if max_blk < rem_budget { max_blk } else { rem_budget }
+      if is_uncompressed {
+        guard blk_bytes <= max_blk else {
+          raise @compress.CompressError::invalid_stream(
+            "lz4: uncompressed block exceeds BlockMaxSize",
+          )
+        }
+        guard blk_bytes <= rem_budget else {
+          raise @compress.CompressError::output_limit_exceeded(
+            limit=max_output_bytes,
+            observed=max_output_bytes,
+          )
+        }
+        for b in blk_view {
+          all_out.push(b)
+        }
+      } else {
+        let dict_base = if block_indep { before_blk } else { frame_start_out }
+        decompress_block_into(blk_view, all_out, dict_base, blk_budget)
+      }
+      if has_content_csum {
+        let produced = all_out.length() - before_blk
+        if produced > 0 {
+          content_hash.update_array(all_out, before_blk, produced)
+        }
+      }
+    }
+    let frame_len = (all_out.length() - frame_start_out).to_uint64()
+    if expected_size is Some(exp_len) {
+      guard frame_len == exp_len else {
+        raise @compress.CompressError::length_mismatch(
+          "lz4: expected \{exp_len} bytes, actual \{frame_len}",
+        )
+      }
+    }
+    if has_content_csum {
+      guard pos + 4 <= n else {
+        raise @compress.CompressError::truncated(
+          "lz4: truncated content checksum",
+        )
+      }
+      let exp_cc = read_le_u32_f(data, pos)
+      pos += 4
+      let act_cc = content_hash.value()
+      guard exp_cc == act_cc else {
+        raise @compress.CompressError::checksum_mismatch(
+          "lz4 content: expected \{exp_cc}, actual \{act_cc}",
+        )
+      }
+    }
+  }
+  Bytes::from_array(all_out)
+}

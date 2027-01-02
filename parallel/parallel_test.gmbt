@@ -1,0 +1,322 @@
+///|
+fn make_par_payload(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  let mut s = 0x13579BDF2468ACE0UL
+  for i in 0..<len {
+    if i % 128 < 96 {
+      out[i] = b"graft parallel compression payload line 0123456789abcdef\n" [i %
+        57]
+    } else {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      out[i] = (s >> 24).to_byte()
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "compress_parallel roundtrips pigz gzip, zlib, lz4, and zstd" {
+  let big = make_par_payload(1100000)
+
+  let gz = @compress_parallel.compress_gzip(big, level=6, chunk_size=131072)
+  assert_true(gz.length() < big.length())
+  assert_eq(@gzip.decompress(gz[:]), big)
+
+  let zl = @compress_parallel.compress_zlib(big, level=6, chunk_size=131072)
+  assert_true(zl.length() < big.length())
+  assert_eq(@zlib.decompress(zl[:]), big)
+
+  let l4 = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=true,
+    content_checksum=true,
+  )
+  assert_true(l4.length() < big.length())
+  assert_eq(@lz4.decompress(l4[:]), big)
+
+  let zs = @compress_parallel.compress_zstd(big, level=3, chunk_size=131072)
+  assert_true(zs.length() < big.length())
+  assert_eq(@zstd.decompress(zs[:]), big)
+
+  let small = b"tiny payload"
+  assert_eq(@gzip.decompress(@compress_parallel.compress_gzip(small)[:]), small)
+  assert_eq(@zlib.decompress(@compress_parallel.compress_zlib(small)[:]), small)
+  assert_eq(@lz4.decompress(@compress_parallel.compress_lz4(small)[:]), small)
+  assert_eq(@zstd.decompress(@compress_parallel.compress_zstd(small)[:]), small)
+}
+
+///|
+#@braid.send
+priv struct ZlibLocalDecodeJob {
+  src : @braid.SharedBytes
+  expected_len : Int32
+  expected_crc : UInt32
+  reply : @braid.Reply[Bool]
+}
+
+///|
+impl @braid.Work for ZlibLocalDecodeJob with fn run(self, _ctx) {
+  let raw = self.src.to_bytes()
+  let ok = try {
+    let out = @zlib.decompress_local(raw[:])
+    out.length() == self.expected_len &&
+    @checksum.crc32_local(out[:]) == self.expected_crc
+  } catch {
+    _ => false
+  }
+  ignore(self.reply.resolve(ok))
+}
+
+///|
+test "concurrent zlib decompress_local alongside main-thread zlib decompress" {
+  let payload = make_par_payload(131072)
+  let expected_crc = @checksum.crc32(payload[:])
+  let compressed = @zlib.compress(payload[:], strategy=Standard(level=6))
+  let shared = @braid.SharedBytes::from_bytes(compressed)
+  let pool = @braid.Pool::global()
+  let tasks : Array[@braid.Task[Bool]] = []
+  pool.scope(
+    fn(scope) raise {
+      for _ in 0..<24 {
+        let (reply, task) : (
+          @braid.Reply[Bool],
+          @braid.Task[Bool],
+        ) = @braid.oneshot()
+        scope.spawn_work(
+          ZlibLocalDecodeJob::{
+            src: shared,
+            expected_len: payload.length(),
+            expected_crc,
+            reply,
+          },
+        )
+        tasks.push(task)
+      }
+      for _ in 0..<12 {
+        assert_eq(@zlib.decompress(compressed[:]), payload)
+      }
+    },
+  )
+  for task in tasks {
+    assert_eq(task.wait(), Ready(true))
+  }
+}
+
+///|
+#@braid.send
+priv struct ParallelCheckWork {
+  src : @braid.SharedBytes
+  gz_data : @braid.SharedBytes
+  expected_xxh3 : UInt64
+  expected_crc32c : UInt32
+  expected_len : Int32
+  reply : @braid.Reply[Bool]
+}
+
+///|
+impl @braid.Work for ParallelCheckWork with fn run(self, _ctx) {
+  let raw = self.src.to_bytes()
+  let gz = self.gz_data.to_bytes()
+  let h_stream = @checksum.Xxh3::new(seed=0UL)
+  h_stream.update(raw[:raw.length() / 2])
+  h_stream.update(raw[raw.length() / 2:])
+  let ok_hash = @checksum.xxh3_64(raw[:]) == self.expected_xxh3 &&
+    h_stream.value() == self.expected_xxh3 &&
+    @checksum.crc32c_local(raw[:]) == self.expected_crc32c
+  let ok_gz = try {
+    @gzip.decompress_local(gz[:]).length() == self.expected_len
+  } catch {
+    _ => false
+  }
+  ignore(self.reply.resolve(ok_hash && ok_gz))
+}
+
+///|
+test "parallel decompress_lz4, decompress_zstd, and concurrent xxh3/crc32c/gzip_local" {
+  let big = make_par_payload(900000)
+
+  let lz4_frame = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=true,
+    content_checksum=true,
+  )
+  assert_eq(@compress_parallel.decompress_lz4(lz4_frame), big)
+
+  let zstd_multi = @compress_parallel.compress_zstd(
+    big,
+    level=3,
+    chunk_size=131072,
+    content_checksum=true,
+  )
+  assert_eq(@compress_parallel.decompress_zstd(zstd_multi), big)
+
+  let expected_xxh3 = @checksum.xxh3_64(big[:])
+  let expected_crc32c = @checksum.crc32c_local(big[:])
+  let gz = @compress_parallel.compress_gzip(big, level=6, chunk_size=131072)
+  let shared_src = @braid.SharedBytes::from_bytes(big)
+  let shared_gz = @braid.SharedBytes::from_bytes(gz)
+  let pool = @braid.Pool::global()
+  let tasks : Array[@braid.Task[Bool]] = []
+  pool.scope(
+    fn(scope) raise {
+      for _ in 0..<16 {
+        let (reply, task) : (
+          @braid.Reply[Bool],
+          @braid.Task[Bool],
+        ) = @braid.oneshot()
+        scope.spawn_work(
+          ParallelCheckWork::{
+            src: shared_src.clone_handle(),
+            gz_data: shared_gz.clone_handle(),
+            expected_xxh3,
+            expected_crc32c,
+            expected_len: big.length(),
+            reply,
+          },
+        )
+        tasks.push(task)
+      }
+      for _ in 0..<8 {
+        assert_eq(@checksum.xxh3_64(big[:]), expected_xxh3)
+        assert_eq(@gzip.decompress(gz[:]), big)
+      }
+    },
+  )
+  for task in tasks {
+    assert_eq(task.wait(), Ready(true))
+  }
+}
+
+///|
+test "compress_parallel lz4 hc levels 9 and 12 roundtrip and concurrent stress" {
+  let big = make_par_payload(524288)
+  let c0 = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=true,
+    content_checksum=true,
+    level=0,
+  )
+  let c9 = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=true,
+    content_checksum=true,
+    level=9,
+  )
+  let c12 = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=true,
+    content_checksum=true,
+    level=12,
+  )
+  assert_true(c9.length() < c0.length())
+  assert_true(c12.length() <= c9.length())
+  assert_eq(@lz4.decompress(c9[:]), big)
+  assert_eq(@compress_parallel.decompress_lz4(c9), big)
+  assert_eq(@lz4.decompress(c12[:]), big)
+  assert_eq(@compress_parallel.decompress_lz4(c12), big)
+
+  for _ in 0..<8 {
+    let f = @compress_parallel.compress_lz4(
+      big,
+      block_max_size=Max64KB,
+      block_checksum=true,
+      content_checksum=true,
+      level=9,
+    )
+    assert_eq(f, c9)
+    assert_eq(@compress_parallel.decompress_lz4(f), big)
+  }
+}
+
+///|
+fn push_le_u32_test(out : Array[Byte], v : UInt32) -> Unit {
+  out.push((v & 0xFFU).to_byte())
+  out.push(((v >> 8) & 0xFFU).to_byte())
+  out.push(((v >> 16) & 0xFFU).to_byte())
+  out.push(((v >> 24) & 0xFFU).to_byte())
+}
+
+///|
+test "parallel decompress_lz4 enforces output budget and raw BlockMaxSize" {
+  // Multi-block compressed frame with tight max_output_bytes (both with and without content_size)
+  let big = make_par_payload(262144)
+  let with_csize = @compress_parallel.compress_lz4(
+    big,
+    block_max_size=Max64KB,
+    block_checksum=false,
+    content_checksum=true,
+  )
+  let limited_with_csize = try {
+    ignore(@compress_parallel.decompress_lz4(with_csize, max_output_bytes=1024))
+    false
+  } catch {
+    OutputLimitExceeded(..) => true
+    _ => false
+  }
+  assert_true(limited_with_csize)
+
+  let no_csize_opts : @lz4.FrameOptions = {
+    block_max_size: .Max64KB,
+    block_independent: true,
+    block_checksum: false,
+    content_checksum: true,
+    content_size: false,
+  }
+  let no_csize = @lz4.compress(big[:], options=no_csize_opts)
+  let limited_no_csize = try {
+    ignore(@compress_parallel.decompress_lz4(no_csize, max_output_bytes=1024))
+    false
+  } catch {
+    OutputLimitExceeded(..) => true
+    _ => false
+  }
+  assert_true(limited_no_csize)
+
+  let limited_zero = try {
+    ignore(@compress_parallel.decompress_lz4(no_csize, max_output_bytes=0))
+    false
+  } catch {
+    OutputLimitExceeded(..) => true
+    _ => false
+  }
+  assert_true(limited_zero)
+
+  // Multi-block frame where the second raw block exceeds Max64KB (65537 > 65536)
+  let raw_frame : Array[Byte] = []
+  let opts64 : @lz4.FrameOptions = {
+    block_max_size: .Max64KB,
+    block_independent: true,
+    block_checksum: false,
+    content_checksum: false,
+    content_size: false,
+  }
+  @lz4.write_frame_header(raw_frame, opts64, 0)
+  // Block 1: valid 4-byte raw block
+  push_le_u32_test(raw_frame, 4U | 0x80000000U)
+  for _ in 0..<4 {
+    raw_frame.push(b'a')
+  }
+  // Block 2: oversized 65537-byte raw block (> 65536 Max64KB)
+  push_le_u32_test(raw_frame, 65537U | 0x80000000U)
+  for _ in 0..<65537 {
+    raw_frame.push(b'b')
+  }
+  push_le_u32_test(raw_frame, 0U)
+  let raw_bytes = Bytes::from_array(raw_frame)
+
+  let oversized_rejected = try {
+    ignore(@compress_parallel.decompress_lz4(raw_bytes))
+    false
+  } catch {
+    InvalidStream(_) => true
+    _ => false
+  }
+  assert_true(oversized_rejected)
+}

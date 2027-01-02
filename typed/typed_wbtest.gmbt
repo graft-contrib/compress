@@ -1,0 +1,204 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct TelemetryBatch {
+  id : Int32
+  service : String
+  ok : Bool
+  samples : Array[Int64]
+  note : String?
+  payload : Bytes
+}
+
+///|
+fn make_sample_bytes(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  for i in 0..<len {
+    out[i] = ((i * 7 + (i / 17)) & 0xFF).to_byte()
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "typed: assoc-trait Codec dispatch, envelopes, and ambient OutputBudget" {
+  given budget : OutputBudget = OutputBudget::default()
+  let sample = make_sample_bytes(4096)
+
+  let expected_crc = @checksum.crc32(sample[:])
+  let flate_env = encode_envelope(
+    FlateCodec::{ },
+    sample[:],
+    { strategy: @compress.Strategy::default(), fast_store: false, },
+  )
+  assert_eq(flate_env.codec, "flate")
+  assert_true(flate_env.header.block_type <= 2)
+  assert_eq(flate_env.crc32, expected_crc)
+  assert_eq(decompress_with(FlateCodec::{ }, flate_env.payload[:]), sample)
+
+  let zlib_rt = roundtrip_verified(ZlibCodec::{ }, sample[:])
+  assert_eq(zlib_rt.header.comp_method, 8)
+  assert_eq(zlib_rt.header.window_bits, 15)
+  assert_eq(zlib_rt.restored, sample)
+
+  let gzip_rt = roundtrip_verified(GzipCodec::{ }, sample[:])
+  assert_eq(gzip_rt.header.comp_method, 8)
+  assert_eq(gzip_rt.restored, sample)
+
+  let lz4_opts = lz4_options[18, 9](block_checksum=true, content_checksum=true)
+  let lz4_env = encode_envelope(Lz4Codec::{ }, sample[:], lz4_opts)
+  assert_eq(lz4_env.header.block_max_bytes, 262144)
+  assert_true(lz4_env.header.block_checksum)
+  assert_true(lz4_env.header.content_checksum)
+  assert_eq(lz4_env.header.content_size, Some(4096UL))
+  assert_eq(lz4_env.crc32, expected_crc)
+  assert_eq(decompress_with(Lz4Codec::{ }, lz4_env.payload[:]), sample)
+
+  let zstd_opts = zstd_options[3](content_checksum=true)
+  let zstd_env = encode_envelope(ZstdCodec::{ }, sample[:], zstd_opts)
+  assert_true(zstd_env.header.content_checksum)
+  assert_eq(zstd_env.header.content_size, Some(4096UL))
+  assert_eq(zstd_env.crc32, expected_crc)
+  assert_eq(decompress_with(ZstdCodec::{ }, zstd_env.payload[:]), sample)
+
+  // Tight ambient OutputBudget enforces bomb protection automatically
+  let tight_failed = {
+    given budget : OutputBudget = OutputBudget::new(64)
+    try {
+      ignore(decompress_with(ZstdCodec::{ }, zstd_env.payload[:]))
+      false
+    } catch {
+      OutputLimitExceeded(..) => true
+      _ => false
+    }
+  }
+  assert_true(tight_failed)
+}
+
+///|
+test "typed: Match-Type positional & named multi-stage pipelines" {
+  given budget : OutputBudget = OutputBudget::default()
+  let sample = make_sample_bytes(2048)
+
+  // 2-stage positional pipeline: LZ4 -> Zstd
+  let pipe2 = (Lz4Codec::{ }, ZstdCodec::{ })
+  assert_eq(stage_count[(Lz4Codec, ZstdCodec)](), 2)
+  let wire2 = encode_pipeline(pipe2, sample[:])
+  let (restored2, hdrs2) = decode_pipeline_with_headers(pipe2, wire2[:])
+  assert_eq(restored2, sample)
+  assert_eq(hdrs2.0.block_max_bytes, 262144)
+  assert_eq(hdrs2.1.content_checksum, false)
+
+  // 3-stage positional pipeline with explicit typed PipelineOptions
+  let pipe3 = (FlateCodec::{ }, GzipCodec::{ }, ZstdCodec::{ })
+  assert_eq(stage_count[(FlateCodec, GzipCodec, ZstdCodec)](), 3)
+  let opts3 = (
+    FlateOptions::{
+      strategy: @compress.Strategy::default(),
+      fast_store: false,
+    },
+    GzipOptions::{
+      strategy: @compress.Strategy::default(),
+      fast_store: false,
+    },
+    zstd_options[5](content_checksum=true),
+  )
+  let wire3 = encode_pipeline_with(pipe3, opts3, sample[:])
+  assert_eq(decode_pipeline(pipe3, wire3[:]), sample)
+  let (restored3, hdrs3) = decode_pipeline_with_headers(pipe3, wire3[:])
+  assert_eq(restored3, sample)
+  assert_true(hdrs3.0.block_type <= 2)
+  assert_eq(hdrs3.1.comp_method, 8)
+  assert_true(hdrs3.2.content_checksum)
+
+  // NamedTuple pipeline preserving stage labels in PipelineHeaders[R]
+  let named = #(inner = ZlibCodec::{ }, outer = Lz4Codec::{ })
+  assert_eq(stage_count[#(inner : ZlibCodec, outer : Lz4Codec)](), 2)
+  let wire_n = encode_named_pipeline(named, sample[:])
+  let (restored_n, hdrs_n) = decode_named_pipeline_with_headers(
+    named,
+    wire_n[:],
+  )
+  assert_eq(restored_n, sample)
+  assert_eq(hdrs_n.inner.comp_method, 8)
+  assert_eq(hdrs_n.inner.window_bits, 15)
+  assert_eq(hdrs_n.outer.block_max_bytes, 262144)
+}
+
+///|
+test "typed: compile-time const BlockConfig, Patch[T] options, and FromStruct compression" {
+  given budget : OutputBudget = OutputBudget::default()
+
+  let cfg = block_config[16, 9]()
+  assert_eq(cfg.block_bits, 16)
+  assert_eq(cfg.block_bytes, 65536)
+  assert_eq(cfg.level, 9)
+  assert_eq(lz4_block_max_size[16](), @lz4.BlockMaxSize::Max64KB)
+  assert_eq(lz4_block_max_size[18](), @lz4.BlockMaxSize::Max256KB)
+  assert_eq(lz4_block_max_size[20](), @lz4.BlockMaxSize::Max1MB)
+  assert_eq(lz4_block_max_size[22](), @lz4.BlockMaxSize::Max4MB)
+
+  // Partial option patching via Patch[T]
+  let base_zstd = zstd_options[3](content_checksum=true)
+  let tuned_zstd = patch_options(
+    base_zstd,
+    #(level = Some(7), content_checksum = None),
+  )
+  assert_eq(tuned_zstd.level, 7)
+  assert_true(tuned_zstd.content_checksum)
+
+  let base_lz4 = @lz4.FrameOptions::default()
+  let tuned_lz4 = patch_options(
+    base_lz4,
+    #(
+      block_max_size = None,
+      block_independent = None,
+      block_checksum = Some(true),
+      content_checksum = Some(true),
+      content_size = Some(true),
+    ),
+  )
+  assert_true(tuned_lz4.block_checksum)
+  assert_eq(tuned_lz4.block_max_size, @lz4.BlockMaxSize::Max256KB)
+
+  // Zero-boilerplate FromStruct[T] + All[R, CodecFrame] compressed struct roundtrip
+  let batch : TelemetryBatch = {
+    id: 42,
+    service: "graft-compress",
+    ok: true,
+    samples: [100L, 200L, 300L, -42L, 999999L],
+    note: Some("typed-codec-pipeline"),
+    payload: b"\xDE\xAD\xBE\xEF\x01\x02\x03\x04",
+  }
+  let compressed_zstd = compress_struct(ZstdCodec::{ }, batch, tuned_zstd)
+  let decoded_zstd : TelemetryBatch = decompress_struct(
+    ZstdCodec::{ },
+    compressed_zstd[:],
+  )
+  assert_eq(decoded_zstd, batch)
+
+  let compressed_lz4 = compress_struct_default(Lz4Codec::{ }, batch)
+  let decoded_lz4 : TelemetryBatch = decompress_struct(
+    Lz4Codec::{ },
+    compressed_lz4[:],
+  )
+  assert_eq(decoded_lz4, batch)
+
+  // NamedTuple row roundtrip directly
+  let row = #(seq = 7U, label = "frame", ratio = 0.42, raw = b"hello")
+  let compressed_row = compress_row(
+    GzipCodec::{ },
+    row,
+    GzipOptions::{
+      strategy: @compress.Strategy::default(),
+      fast_store: false,
+    },
+  )
+  let decoded_row : #(
+    seq : UInt32,
+    label : String,
+    ratio : Double,
+    raw : Bytes,
+  ) = decompress_row(GzipCodec::{ }, compressed_row[:])
+  assert_eq(decoded_row.seq, 7U)
+  assert_eq(decoded_row.label, "frame")
+  assert_eq(decoded_row.raw, b"hello")
+}

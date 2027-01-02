@@ -1,0 +1,191 @@
+///|
+const OPT_NUM : Int32 = 4096
+
+///|
+const OPT_INF : Int32 = 0x3FFF_FFFF
+
+///|
+fn hc_sufficient_len(level : Int32) -> Int32 {
+  match level {
+    10 => 128
+    11 => 256
+    _ => 274
+  }
+}
+
+///|
+fn lz4_lit_price(litlen : Int32) -> Int32 {
+  if litlen >= 15 {
+    litlen + 1 + (litlen - 15) / 255
+  } else {
+    litlen
+  }
+}
+
+///|
+fn lz4_match_price(mlen : Int32) -> Int32 {
+  let mc = mlen - LZ4_MIN_MATCH
+  if mc >= 15 {
+    4 + (mc - 15) / 255
+  } else {
+    3
+  }
+}
+
+///|
+fn is_pure_repeat_run(buf : BytesView, ip : Int32, ml : Int32) -> Bool {
+  if ml < 64 {
+    return false
+  }
+  let pat = lz4_read_le_u32_view(buf, ip)
+  if lz4_read_le_u32_view(buf, ip + 4) != pat {
+    return false
+  }
+  4 + hc_count_pattern(buf, ip + 4, ip + ml, pat) == ml
+}
+
+///|
+fn compress_hc_optimal(buf : BytesView, start : Int32, level : Int32) -> Bytes {
+  let total = buf.length()
+  let mflimit = total - LZ4_MFLIMIT
+  let match_limit = total - LZ4_LAST_LITERALS
+  let max_attempts = hc_max_attempts(level)
+  let sufficient_len = hc_sufficient_len(level)
+  let hc = HcTable::new()
+  if start > 0 {
+    hc.insert_up_to(buf, start - 1)
+  }
+  let dp_cap = OPT_NUM + 1
+  let opt_price = FixedArray::make(dp_cap, OPT_INF)
+  let opt_mlen = FixedArray::make(dp_cap, 0)
+  let opt_off = FixedArray::make(dp_cap, 0)
+  let opt_litlen = FixedArray::make(dp_cap, 0)
+  let bt_pos : Array[Int32] = []
+  let bt_mlen : Array[Int32] = []
+  let bt_off : Array[Int32] = []
+  given out : Array[Byte] = []
+  let mut ip = start
+  let mut anchor = start
+  while ip <= mflimit {
+    let #(length = first_ml, offset = first_off) = hc.find_best_match(
+      buf,
+      ip,
+      match_limit,
+      max_attempts,
+      LZ4_MIN_MATCH,
+    )
+    if first_ml < LZ4_MIN_MATCH {
+      ip += 1
+      continue
+    }
+    if first_ml >= sufficient_len ||
+      first_ml >= OPT_NUM ||
+      is_pure_repeat_run(buf, ip, first_ml) {
+      lz4_emit_sequence(buf, anchor, ip - anchor, first_off, first_ml)
+      ip += first_ml
+      anchor = ip
+      continue
+    }
+    let ip_start = ip
+    let init_lit = ip_start - anchor
+    opt_price[0] = lz4_lit_price(init_lit)
+    opt_mlen[0] = 0
+    opt_off[0] = 0
+    opt_litlen[0] = init_lit
+    for i in 1..<=first_ml {
+      opt_price[i] = OPT_INF
+    }
+    opt_price[1] = lz4_lit_price(init_lit + 1)
+    opt_mlen[1] = 1
+    opt_off[1] = 0
+    opt_litlen[1] = init_lit + 1
+    let p0 = opt_price[0]
+    for l in LZ4_MIN_MATCH..<=first_ml {
+      let p = p0 + lz4_match_price(l)
+      if p <= opt_price[l] {
+        opt_price[l] = p
+        opt_mlen[l] = l
+        opt_off[l] = first_off
+        opt_litlen[l] = 0
+      }
+    }
+    let mut last_pos = first_ml
+    let mut cur : Int32 = 1
+    let mut end_pos = last_pos
+    while cur < last_pos {
+      let cur_lit = opt_litlen[cur]
+      let lit_p = opt_price[cur] + lz4_lit_price(cur_lit + 1) -
+        lz4_lit_price(cur_lit)
+      if lit_p < opt_price[cur + 1] {
+        opt_price[cur + 1] = lit_p
+        opt_mlen[cur + 1] = 1
+        opt_off[cur + 1] = 0
+        opt_litlen[cur + 1] = cur_lit + 1
+      }
+      if ip_start + cur <= mflimit {
+        let #(length = ml, offset = off) = hc.find_best_match(
+          buf,
+          ip_start + cur,
+          match_limit,
+          max_attempts,
+          LZ4_MIN_MATCH,
+        )
+        if ml >= LZ4_MIN_MATCH {
+          if ml >= sufficient_len || cur + ml > OPT_NUM {
+            end_pos = cur
+            break
+          }
+          let cand_end = cur + ml
+          if cand_end > last_pos {
+            for j in (last_pos + 1)..<=cand_end {
+              opt_price[j] = OPT_INF
+            }
+            last_pos = cand_end
+          }
+          let base_p = opt_price[cur]
+          for l in LZ4_MIN_MATCH..<=ml {
+            let p = base_p + lz4_match_price(l)
+            let target = cur + l
+            if p < opt_price[target] ||
+              (p == opt_price[target] && opt_litlen[target] > 0) {
+              opt_price[target] = p
+              opt_mlen[target] = l
+              opt_off[target] = off
+              opt_litlen[target] = 0
+            }
+          }
+        }
+      }
+      cur += 1
+      if cur == last_pos {
+        end_pos = last_pos
+      }
+    }
+    bt_pos.clear()
+    bt_mlen.clear()
+    bt_off.clear()
+    let mut pos = end_pos
+    while pos > 0 {
+      let m = opt_mlen[pos]
+      if m == 1 {
+        pos -= 1
+      } else {
+        let m_start = pos - m
+        bt_pos.push(m_start)
+        bt_mlen.push(m)
+        bt_off.push(opt_off[pos])
+        pos = m_start
+      }
+    }
+    let mut bi = bt_pos.length() - 1
+    while bi >= 0 {
+      let m_start = ip_start + bt_pos[bi]
+      lz4_emit_sequence(buf, anchor, m_start - anchor, bt_off[bi], bt_mlen[bi])
+      anchor = m_start + bt_mlen[bi]
+      bi -= 1
+    }
+    ip = ip_start + end_pos
+  }
+  lz4_emit_literals_only(buf, anchor, total - anchor)
+  Bytes::from_array(out)
+}

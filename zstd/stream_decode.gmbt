@@ -1,0 +1,436 @@
+///|
+priv enum StreamDecPhase {
+  NeedMagic
+  SkipSize
+  SkipPayload(Int64)
+  FrameHeader
+  BlockHeader
+  BlockPayload(last~ : Bool, btype~ : Int32, bsize~ : Int32)
+  FrameChecksum
+}
+
+///|
+/// Incremental RFC 8878 Zstandard decoder with bounded sliding-window history
+/// and streaming XXH64 verification. Handles arbitrary 1-byte or chunked input,
+/// multi-frame streams, skippable frames, and formatted/raw dictionaries.
+struct StreamDecoder {
+  tabs : ZstdDecTables
+  dict : ParsedDict?
+  max_output_bytes : Int32
+  max_window_bytes : Int32
+  mut phase : StreamDecPhase
+  pending : Array[Byte]
+  mut pending_off : Int32
+  mut frame_state : FrameState?
+  history : Array[Byte]
+  mut hist_cap : Int32
+  mut total_out : Int64
+  mut frame_out : Int64
+  hasher : @checksum.Xxh64
+  blk_out : Array[Byte]
+}
+
+///|
+pub fn StreamDecoder::new(
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  max_window_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  dictionary? : BytesView,
+) -> StreamDecoder raise @compress.CompressError {
+  guard max_output_bytes >= 0 && max_window_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument(
+      "zstd: negative output/window limit",
+    )
+  }
+  let dict : ParsedDict? = match dictionary {
+    Some(d) => Some(parse_zstd_dict(d))
+    None => None
+  }
+  {
+    tabs: make_zstd_dec_tables(),
+    dict,
+    max_output_bytes,
+    max_window_bytes,
+    phase: .NeedMagic,
+    pending: [],
+    pending_off: 0,
+    frame_state: None,
+    history: [],
+    hist_cap: 0,
+    total_out: 0L,
+    frame_out: 0L,
+    hasher: @checksum.Xxh64::new(seed=0UL),
+    blk_out: [],
+  }
+}
+
+///|
+fn StreamDecoder::avail(self : StreamDecoder) -> Int32 {
+  self.pending.length() - self.pending_off
+}
+
+///|
+fn StreamDecoder::compact(self : StreamDecoder) -> Unit {
+  if self.pending_off == 0 {
+    return
+  }
+  if self.pending_off >= self.pending.length() {
+    self.pending.clear()
+    self.pending_off = 0
+  } else if self.pending_off >= 4096 ||
+    self.pending_off * 2 >= self.pending.length() {
+    let rem = self.pending.length() - self.pending_off
+    for i in 0..<rem {
+      self.pending[i] = self.pending[self.pending_off + i]
+    }
+    while self.pending.length() > rem {
+      let _ = self.pending.pop()
+    }
+    self.pending_off = 0
+  }
+}
+
+///|
+fn StreamDecoder::read_u32_at(self : StreamDecoder, rel : Int32) -> UInt32 {
+  let off = self.pending_off + rel
+  self.pending[off].to_uint() | (self.pending[off + 1].to_uint() << 8) |
+    (self.pending[off + 2].to_uint() << 16) |
+    (self.pending[off + 3].to_uint() << 24)
+}
+
+///|
+fn StreamDecoder::read_u24_at(self : StreamDecoder, rel : Int32) -> Int32 {
+  let off = self.pending_off + rel
+  self.pending[off].to_int() | (self.pending[off + 1].to_int() << 8) |
+    (self.pending[off + 2].to_int() << 16)
+}
+
+///|
+fn StreamDecoder::read_u16_at(self : StreamDecoder, rel : Int32) -> Int32 {
+  let off = self.pending_off + rel
+  self.pending[off].to_int() | (self.pending[off + 1].to_int() << 8)
+}
+
+///|
+fn StreamDecoder::read_u64_at(self : StreamDecoder, rel : Int32) -> UInt64 {
+  self.read_u32_at(rel).to_uint64() |
+    (self.read_u32_at(rel + 4).to_uint64() << 32)
+}
+
+///|
+fn StreamDecoder::trim_history(self : StreamDecoder) -> Unit {
+  if self.hist_cap <= 0 {
+    self.history.clear()
+    return
+  }
+  let extra = self.history.length() - self.hist_cap
+  if extra >= 65536 || self.history.length() > self.hist_cap * 2 {
+    let keep = self.hist_cap
+    let start = self.history.length() - keep
+    for i in 0..<keep {
+      self.history[i] = self.history[start + i]
+    }
+    while self.history.length() > keep {
+      let _ = self.history.pop()
+    }
+  }
+}
+
+///|
+fn StreamDecoder::emit_bytes(
+  self : StreamDecoder,
+  chunk : Array[Byte],
+  out : Array[Byte],
+) -> Unit {
+  if chunk.length() == 0 {
+    return
+  }
+  for b in chunk {
+    out.push(b)
+    self.history.push(b)
+  }
+  self.frame_out += chunk.length().to_int64()
+  self.total_out += chunk.length().to_int64()
+  if self.frame_state is Some(st) && st.has_csum {
+    self.hasher.update_array(chunk, 0, chunk.length())
+  }
+  self.trim_history()
+}
+
+///|
+/// Feeds arbitrary compressed input bytes and returns newly decoded output bytes.
+pub fn StreamDecoder::push(
+  self : StreamDecoder,
+  data : BytesView,
+) -> Bytes raise @compress.CompressError {
+  for b in data {
+    self.pending.push(b)
+  }
+  let out : Array[Byte] = []
+  let mut progress = true
+  while progress {
+    progress = false
+    match self.phase {
+      NeedMagic => {
+        if self.avail() < 4 {
+          break
+        }
+        let magic = self.read_u32_at(0)
+        self.pending_off += 4
+        if (magic & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE {
+          self.phase = .SkipSize
+          progress = true
+        } else if magic == ZSTD_FRAME_MAGIC {
+          self.phase = .FrameHeader
+          progress = true
+        } else {
+          raise @compress.CompressError::invalid_header("zstd: bad frame magic")
+        }
+      }
+      SkipSize => {
+        if self.avail() < 4 {
+          break
+        }
+        let skip_len = self.read_u32_at(0).to_uint64().reinterpret_as_int64()
+        self.pending_off += 4
+        self.phase = .SkipPayload(skip_len)
+        progress = true
+      }
+      SkipPayload(rem) =>
+        if rem == 0L {
+          self.phase = .NeedMagic
+          progress = true
+        } else {
+          let av = self.avail().to_int64()
+          if av == 0L {
+            break
+          }
+          let take = if av < rem { av } else { rem }
+          self.pending_off += take.to_int()
+          let next_rem = rem - take
+          self.phase = if next_rem == 0L {
+            .NeedMagic
+          } else {
+            .SkipPayload(next_rem)
+          }
+          progress = next_rem == 0L
+        }
+      FrameHeader => {
+        if self.avail() < 1 {
+          break
+        }
+        let fhd = self.pending[self.pending_off].to_int()
+        let fcs_flag = (fhd >> 6) & 0x03
+        let single_segment = (fhd & 0x20) != 0
+        let reserved = (fhd & 0x08) != 0
+        let dict_flag = fhd & 0x03
+        guard !reserved else {
+          raise @compress.CompressError::invalid_header(
+            "zstd: reserved descriptor bit set",
+          )
+        }
+        let dict_id_bytes = match dict_flag {
+          0 => 0
+          1 => 1
+          2 => 2
+          _ => 4
+        }
+        let fcs_bytes = match fcs_flag {
+          0 => if single_segment { 1 } else { 0 }
+          1 => 2
+          2 => 4
+          _ => 8
+        }
+        let wd_bytes = if single_segment { 0 } else { 1 }
+        let hdr_need = 1 + wd_bytes + dict_id_bytes + fcs_bytes
+        if self.avail() < hdr_need {
+          break
+        }
+        let mut rel = 1
+        let mut window_size = 0L
+        if !single_segment {
+          let wd = self.pending[self.pending_off + rel].to_int()
+          rel += 1
+          let exponent = (wd >> 3) & 0x1F
+          let mantissa = wd & 0x07
+          let win_base = 1L << (10 + exponent)
+          window_size = win_base + (win_base >> 3) * mantissa.to_int64()
+        }
+        let mut dict_id : UInt32 = 0U
+        for i in 0..<dict_id_bytes {
+          dict_id = dict_id |
+            (self.pending[self.pending_off + rel + i].to_uint() << (i * 8))
+        }
+        rel += dict_id_bytes
+        let mut expected_fcs : UInt64? = None
+        if fcs_bytes > 0 {
+          let fcs = match fcs_bytes {
+            1 => self.pending[self.pending_off + rel].to_uint64()
+            2 => self.read_u16_at(rel).to_uint64() + 256UL
+            4 => self.read_u32_at(rel).to_uint64()
+            _ => self.read_u64_at(rel)
+          }
+          rel += fcs_bytes
+          expected_fcs = Some(fcs)
+          if single_segment {
+            window_size = fcs.reinterpret_as_int64()
+          }
+        }
+        guard window_size >= 0L &&
+          window_size <= self.max_window_bytes.to_int64() else {
+          raise @compress.CompressError::output_limit_exceeded(
+            limit=self.max_window_bytes,
+            observed=self.max_window_bytes,
+          )
+        }
+        self.pending_off += rel
+        let st = init_frame_state(
+          fhd,
+          window_size,
+          dict_id,
+          expected_fcs,
+          self.dict,
+        )
+        self.frame_state = Some(st)
+        self.history.clear()
+        self.hist_cap = if window_size > self.max_window_bytes.to_int64() {
+          self.max_window_bytes
+        } else {
+          window_size.to_int()
+        }
+        self.frame_out = 0L
+        if st.has_csum {
+          self.hasher.reset(seed=0UL)
+        }
+        self.phase = .BlockHeader
+        progress = true
+      }
+      BlockHeader => {
+        if self.avail() < 3 {
+          break
+        }
+        let bh = self.read_u24_at(0)
+        self.pending_off += 3
+        let last = (bh & 1) != 0
+        let btype = (bh >> 1) & 0x03
+        let bsize = bh >> 3
+        if btype == 3 {
+          raise @compress.CompressError::invalid_stream(
+            "zstd: reserved block type",
+          )
+        }
+        if bsize > ZSTD_BLOCK_MAX_SIZE {
+          raise @compress.CompressError::invalid_stream(
+            "zstd: block exceeds 128 KiB",
+          )
+        }
+        self.phase = .BlockPayload(last~, btype~, bsize~)
+        progress = true
+      }
+      BlockPayload(last~, btype~, bsize~) => {
+        let need = if btype == 1 { 1 } else { bsize }
+        if self.avail() < need {
+          break
+        }
+        guard self.frame_state is Some(st) else {
+          raise @compress.CompressError::invalid_stream(
+            "zstd: missing frame state",
+          )
+        }
+        let rem_budget = self.max_output_bytes - self.total_out.to_int()
+        self.blk_out.clear()
+        match btype {
+          0 => {
+            guard bsize <= rem_budget else {
+              raise @compress.CompressError::output_limit_exceeded(
+                limit=self.max_output_bytes,
+                observed=self.max_output_bytes,
+              )
+            }
+            for i in 0..<bsize {
+              self.blk_out.push(self.pending[self.pending_off + i])
+            }
+            self.pending_off += bsize
+          }
+          1 => {
+            guard bsize <= rem_budget else {
+              raise @compress.CompressError::output_limit_exceeded(
+                limit=self.max_output_bytes,
+                observed=self.max_output_bytes,
+              )
+            }
+            let ch = self.pending[self.pending_off]
+            self.pending_off += 1
+            for _ in 0..<bsize {
+              self.blk_out.push(ch)
+            }
+          }
+          _ => {
+            let blk = FixedArray::makei(
+              bsize,
+              fn(i) { self.pending[self.pending_off + i] },
+            ).unsafe_reinterpret_as_bytes()
+            self.pending_off += bsize
+            given _tabs : ZstdDecTables = self.tabs
+            decode_compressed_block_into(
+              st,
+              blk[:],
+              self.history,
+              self.history.length(),
+              self.blk_out,
+              rem_budget,
+            )
+          }
+        }
+        self.emit_bytes(self.blk_out, out)
+        if last {
+          if st.expected_fcs is Some(exp_len) {
+            guard self.frame_out.reinterpret_as_uint64() == exp_len else {
+              raise @compress.CompressError::length_mismatch(
+                "zstd: expected \{exp_len} bytes, actual \{self.frame_out}",
+              )
+            }
+          }
+          if st.has_csum {
+            self.phase = .FrameChecksum
+          } else {
+            self.frame_state = None
+            self.history.clear()
+            self.phase = .NeedMagic
+          }
+        } else {
+          self.phase = .BlockHeader
+        }
+        progress = true
+      }
+      FrameChecksum => {
+        if self.avail() < 4 {
+          break
+        }
+        let expected_cs = self.read_u32_at(0)
+        self.pending_off += 4
+        let actual_cs = (self.hasher.value() & 0xFFFFFFFFUL).to_uint()
+        guard expected_cs == actual_cs else {
+          raise @compress.CompressError::checksum_mismatch(
+            "zstd: expected \{expected_cs}, actual \{actual_cs}",
+          )
+        }
+        self.frame_state = None
+        self.history.clear()
+        self.phase = .NeedMagic
+        progress = true
+      }
+    }
+  }
+  self.compact()
+  Bytes::from_array(out)
+}
+
+///|
+/// Verifies that all frames have terminated with no trailing partial data.
+pub fn StreamDecoder::finish(
+  self : StreamDecoder,
+) -> Unit raise @compress.CompressError {
+  if !(self.phase is NeedMagic) || self.avail() != 0 {
+    raise @compress.CompressError::truncated("zstd: unexpected end of stream")
+  }
+}

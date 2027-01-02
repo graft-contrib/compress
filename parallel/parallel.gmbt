@@ -1,0 +1,961 @@
+///|
+const DEFLATE_DICT_WINDOW : Int32 = 32768
+
+///|
+fn push_le_u32(out : Array[Byte], v : UInt32) -> Unit {
+  out.push((v & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 16) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 24) & 0xFFU).reinterpret_as_int().to_byte())
+}
+
+///|
+fn push_be_u32(out : Array[Byte], v : UInt32) -> Unit {
+  out.push(((v >> 24) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 16) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push(((v >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+  out.push((v & 0xFFU).reinterpret_as_int().to_byte())
+}
+
+///|
+fn copy_shared_slice(
+  src : @braid.SharedBytes,
+  start : Int32,
+  len : Int32,
+) -> Bytes {
+  if len <= 0 {
+    return b""
+  }
+  let buf = FixedArray::make(len, b'\x00')
+  src.copy_to(start, buf, 0, len)
+  Bytes::from_array(buf)
+}
+
+///|
+#@braid.send
+priv struct DeflateChunkTask {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  dict_start : Int32
+  dict_len : Int32
+  level : Int32
+  is_last : Bool
+  use_crc32 : Bool
+}
+
+///|
+#@braid.send
+priv struct DeflateChunkOutput {
+  data : Bytes
+  checksum : UInt32
+  len : Int32
+}
+
+///|
+#@braid.send
+priv struct DeflateChunkWork {
+  task : DeflateChunkTask
+  reply : @braid.Reply[DeflateChunkOutput]
+}
+
+///|
+impl @braid.Work for DeflateChunkWork with fn run(self, _ctx) {
+  let t = self.task
+  let chunk = copy_shared_slice(t.src, t.start, t.len)
+  let dict = copy_shared_slice(t.src, t.dict_start, t.dict_len)
+  let comp = encode_deflate_chunk_local(chunk[:], dict[:], t.level, t.is_last)
+  let csum = if t.use_crc32 {
+    @checksum.crc32_local(chunk[:])
+  } else {
+    @checksum.adler32(chunk[:])
+  }
+  let _ = self.reply.resolve({ data: comp, checksum: csum, len: t.len, })
+}
+
+///|
+fn run_parallel_deflate(
+  data : Bytes,
+  level : Int32,
+  chunk_size : Int32,
+  use_crc32 : Bool,
+) -> #(chunks : Array[DeflateChunkOutput], checksum : UInt32) {
+  let total = data.length()
+  let eff_chunk = if chunk_size < 32768 { 32768 } else { chunk_size }
+  let num_chunks = (total + eff_chunk - 1) / eff_chunk
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let pool = @braid.Pool::global()
+  let results : Array[DeflateChunkOutput] = []
+  let tasks : Array[@braid.Task[DeflateChunkOutput]] = []
+  pool.scope(
+    fn(scope) {
+      for i in 0..<num_chunks {
+        let start = i * eff_chunk
+        let rem = total - start
+        let len = if rem < eff_chunk { rem } else { eff_chunk }
+        let dict_start = if start > DEFLATE_DICT_WINDOW {
+          start - DEFLATE_DICT_WINDOW
+        } else {
+          0
+        }
+        let dict_len = start - dict_start
+        let is_last = i == num_chunks - 1
+        let t_spec : DeflateChunkTask = {
+          src: shared.clone_handle(),
+          start,
+          len,
+          dict_start,
+          dict_len,
+          level,
+          is_last,
+          use_crc32,
+        }
+        let handle = scope.spawn_task(
+          fn(reply) -> DeflateChunkWork { { task: t_spec, reply, } },
+        )
+        tasks.push(handle)
+      }
+    },
+  )
+  let mut combined_csum = if use_crc32 { 0U } else { 1U }
+  for i in 0..<tasks.length() {
+    match tasks[i].wait() {
+      Ready(out) => {
+        if i == 0 {
+          combined_csum = out.checksum
+        } else if use_crc32 {
+          combined_csum = @checksum.crc32_combine(
+            combined_csum,
+            out.checksum,
+            out.len.to_int64(),
+          )
+        } else {
+          combined_csum = @checksum.adler32_combine(
+            combined_csum,
+            out.checksum,
+            out.len.to_int64(),
+          )
+        }
+        results.push(out)
+      }
+      _ => ()
+    }
+  }
+  #(chunks = results, checksum = combined_csum)
+}
+
+///|
+/// Compresses `data` into a single-member RFC 1952 gzip stream using `braid`
+/// (`pigz`-style 32 KiB sliding-window dictionaries + `SyncFlush` + `crc32_combine`).
+pub fn compress_gzip(
+  data : Bytes,
+  level~ : Int32 = 6,
+  chunk_size~ : Int32 = 262144,
+) -> Bytes {
+  let eff_chunk = if chunk_size < 32768 { 32768 } else { chunk_size }
+  if data.length() < eff_chunk * 2 || @braid.Pool::global().threads() <= 1 {
+    return @gzip.compress(data[:], strategy=Standard(level~))
+  }
+  let #(chunks~, checksum = combined_crc) = run_parallel_deflate(
+    data,
+    level,
+    eff_chunk,
+    true,
+  )
+  let out : Array[Byte] = [
+    b'\x1F',
+    b'\x8B',
+    b'\x08',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'\x03',
+  ]
+  for c in chunks {
+    for b in c.data {
+      out.push(b)
+    }
+  }
+  push_le_u32(out, combined_crc)
+  push_le_u32(out, data.length().reinterpret_as_uint())
+  Bytes::from_array(out)
+}
+
+///|
+/// Compresses `data` into a single-stream RFC 1950 zlib stream using `braid`
+/// (`dictionary` + `SyncFlush` + `adler32_combine`).
+pub fn compress_zlib(
+  data : Bytes,
+  level~ : Int32 = 6,
+  chunk_size~ : Int32 = 262144,
+) -> Bytes {
+  let eff_chunk = if chunk_size < 32768 { 32768 } else { chunk_size }
+  if data.length() < eff_chunk * 2 || @braid.Pool::global().threads() <= 1 {
+    return @zlib.compress(data[:], strategy=Standard(level~))
+  }
+  let #(chunks~, checksum = combined_adler) = run_parallel_deflate(
+    data,
+    level,
+    eff_chunk,
+    false,
+  )
+  let cmf : UInt32 = 0x78U
+  let flevel : UInt32 = if level <= 1 {
+    0U
+  } else if level <= 5 {
+    1U
+  } else if level <= 6 { 2U } else { 3U }
+  let mut flg : UInt32 = flevel << 6
+  let rem = ((cmf << 8) | flg) % 31U
+  if rem != 0U {
+    flg += 31U - rem
+  }
+  let out : Array[Byte] = [
+    cmf.reinterpret_as_int().to_byte(),
+    flg.reinterpret_as_int().to_byte(),
+  ]
+  for c in chunks {
+    for b in c.data {
+      out.push(b)
+    }
+  }
+  push_be_u32(out, combined_adler)
+  Bytes::from_array(out)
+}
+
+///|
+#@braid.send
+priv struct Lz4BlockTask {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  block_checksum : Bool
+  level : Int32
+}
+
+///|
+#@braid.send
+priv struct Lz4BlockOutput {
+  data : Bytes
+  uncompressed : Bool
+  checksum : UInt32
+}
+
+///|
+#@braid.send
+priv struct Lz4BlockWork {
+  task : Lz4BlockTask
+  reply : @braid.Reply[Lz4BlockOutput]
+}
+
+///|
+impl @braid.Work for Lz4BlockWork with fn run(self, _ctx) {
+  let t = self.task
+  let blk = copy_shared_slice(t.src, t.start, t.len)
+  let comp = @lz4.compress_block(blk[:], level=t.level)
+  let (payload, uncomp) = if comp.length() < blk.length() {
+    (comp, false)
+  } else {
+    (blk, true)
+  }
+  let cs = if t.block_checksum {
+    @checksum.xxh32(payload[:], seed=0U)
+  } else {
+    0U
+  }
+  let _ = self.reply.resolve(
+    { data: payload, uncompressed: uncomp, checksum: cs, },
+  )
+}
+
+///|
+/// Compresses `data` into a standard independent-block LZ4 Frame Format v1.6.4
+/// stream in parallel across `braid` workers.
+pub fn compress_lz4(
+  data : Bytes,
+  block_max_size~ : @lz4.BlockMaxSize = Max256KB,
+  block_checksum~ : Bool = false,
+  content_checksum~ : Bool = true,
+  level~ : Int32 = 0,
+) -> Bytes {
+  let opts : @lz4.FrameOptions = {
+    block_max_size,
+    block_independent: true,
+    block_checksum,
+    content_checksum,
+    content_size: true,
+  }
+  let max_blk = block_max_size.bytes()
+  let total = data.length()
+  if total < max_blk * 2 || @braid.Pool::global().threads() <= 1 {
+    return @lz4.compress(data[:], options=opts, level~)
+  }
+  let num_blocks = (total + max_blk - 1) / max_blk
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let pool = @braid.Pool::global()
+  let tasks : Array[@braid.Task[Lz4BlockOutput]] = []
+  pool.scope(
+    fn(scope) {
+      for i in 0..<num_blocks {
+        let start = i * max_blk
+        let rem = total - start
+        let len = if rem < max_blk { rem } else { max_blk }
+        let t_spec : Lz4BlockTask = {
+          src: shared.clone_handle(),
+          start,
+          len,
+          block_checksum,
+          level,
+        }
+        tasks.push(
+          scope.spawn_task(
+            fn(reply) -> Lz4BlockWork { { task: t_spec, reply, } },
+          ),
+        )
+      }
+    },
+  )
+  let out : Array[Byte] = []
+  @lz4.write_frame_header(out, opts, total)
+  for h in tasks {
+    if h.wait() is Ready(blk) {
+      let sz = blk.data.length().reinterpret_as_uint()
+      push_le_u32(out, if blk.uncompressed { sz | 0x80000000U } else { sz })
+      for b in blk.data {
+        out.push(b)
+      }
+      if block_checksum {
+        push_le_u32(out, blk.checksum)
+      }
+    }
+  }
+  push_le_u32(out, 0U)
+  if content_checksum {
+    push_le_u32(out, @checksum.xxh32(data[:], seed=0U))
+  }
+  Bytes::from_array(out)
+}
+
+///|
+#@braid.send
+priv struct ZstdFrameTask {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  level : Int32
+  content_checksum : Bool
+}
+
+///|
+#@braid.send
+priv struct ZstdFrameWork {
+  task : ZstdFrameTask
+  reply : @braid.Reply[Bytes]
+}
+
+///|
+impl @braid.Work for ZstdFrameWork with fn run(self, _ctx) {
+  let t = self.task
+  let chunk = copy_shared_slice(t.src, t.start, t.len)
+  let frame = @zstd.compress(
+    chunk[:],
+    level=t.level,
+    content_checksum=t.content_checksum,
+  )
+  let _ = self.reply.resolve(frame)
+}
+
+///|
+/// Compresses `data` into concatenated RFC 8878 Zstandard frames in parallel
+/// across `braid` workers (standard multi-frame stream decodable by `zstd -d`).
+pub fn compress_zstd(
+  data : Bytes,
+  level~ : Int32 = 3,
+  chunk_size~ : Int32 = 262144,
+  content_checksum~ : Bool = true,
+) -> Bytes {
+  let eff_chunk = if chunk_size < 16384 { 16384 } else { chunk_size }
+  let total = data.length()
+  if total < eff_chunk * 2 || @braid.Pool::global().threads() <= 1 {
+    return @zstd.compress(data[:], level~, content_checksum~)
+  }
+  let num_frames = (total + eff_chunk - 1) / eff_chunk
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let pool = @braid.Pool::global()
+  let tasks : Array[@braid.Task[Bytes]] = []
+  pool.scope(
+    fn(scope) {
+      for i in 0..<num_frames {
+        let start = i * eff_chunk
+        let rem = total - start
+        let len = if rem < eff_chunk { rem } else { eff_chunk }
+        let t_spec : ZstdFrameTask = {
+          src: shared.clone_handle(),
+          start,
+          len,
+          level,
+          content_checksum,
+        }
+        tasks.push(
+          scope.spawn_task(
+            fn(reply) -> ZstdFrameWork { { task: t_spec, reply, } },
+          ),
+        )
+      }
+    },
+  )
+  let out : Array[Byte] = []
+  for h in tasks {
+    if h.wait() is Ready(frame) {
+      for b in frame {
+        out.push(b)
+      }
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn read_le_u32_p(data : Bytes, off : Int32) -> UInt32 {
+  data[off].to_uint() | (data[off + 1].to_uint() << 8) |
+    (data[off + 2].to_uint() << 16) |
+    (data[off + 3].to_uint() << 24)
+}
+
+///|
+fn read_le_u64_p(data : Bytes, off : Int32) -> UInt64 {
+  read_le_u32_p(data, off).to_uint64() |
+    (read_le_u32_p(data, off + 4).to_uint64() << 32)
+}
+
+///|
+#@braid.send
+priv struct ParDecompResult {
+  ok : Bool
+  err_kind : Int32
+  err_msg : String
+  data : Bytes
+}
+
+///|
+fn raise_par_decomp_err(
+  err_kind : Int32,
+  err_msg : String,
+  limit : Int32,
+) -> Unit raise @compress.CompressError {
+  if err_kind == 1 {
+    raise @compress.CompressError::checksum_mismatch(err_msg)
+  } else if err_kind == 2 {
+    raise @compress.CompressError::output_limit_exceeded(limit~, observed=limit)
+  } else {
+    raise @compress.CompressError::invalid_stream(err_msg)
+  }
+}
+
+///|
+#@braid.send
+priv struct Lz4DecompBlockTask {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  raw : Bool
+  blk_max : Int32
+  blk_budget : Int32
+  has_csum : Bool
+  expected_csum : UInt32
+}
+
+///|
+#@braid.send
+priv struct Lz4DecompBlockWork {
+  task : Lz4DecompBlockTask
+  reply : @braid.Reply[ParDecompResult]
+}
+
+///|
+impl @braid.Work for Lz4DecompBlockWork with fn run(self, _ctx) {
+  let t = self.task
+  let slice = copy_shared_slice(t.src, t.start, t.len)
+  if t.has_csum {
+    let actual = @checksum.xxh32(slice[:], seed=0U)
+    if actual != t.expected_csum {
+      ignore(
+        self.reply.resolve(
+          {
+            ok: false,
+            err_kind: 1,
+            err_msg: "lz4 block checksum mismatch: expected \{t.expected_csum}, actual \{actual}",
+            data: b"",
+          },
+        ),
+      )
+      return
+    }
+  }
+  if t.raw {
+    if t.len > t.blk_max {
+      ignore(
+        self.reply.resolve(
+          {
+            ok: false,
+            err_kind: 3,
+            err_msg: "lz4: uncompressed block exceeds BlockMaxSize",
+            data: b"",
+          },
+        ),
+      )
+      return
+    }
+    if t.len > t.blk_budget {
+      ignore(
+        self.reply.resolve(
+          {
+            ok: false,
+            err_kind: 2,
+            err_msg: "output limit exceeded",
+            data: b"",
+          },
+        ),
+      )
+      return
+    }
+    ignore(
+      self.reply.resolve({ ok: true, err_kind: 0, err_msg: "", data: slice, }),
+    )
+    return
+  }
+  if t.blk_budget == 0 {
+    if slice.length() == 0 || (slice.length() == 1 && slice[0] == b'\x00') {
+      ignore(
+        self.reply.resolve({ ok: true, err_kind: 0, err_msg: "", data: b"", }),
+      )
+    } else {
+      ignore(
+        self.reply.resolve(
+          {
+            ok: false,
+            err_kind: 2,
+            err_msg: "output limit exceeded",
+            data: b"",
+          },
+        ),
+      )
+    }
+    return
+  }
+  let res : ParDecompResult = try {
+    let dec = @lz4.decompress_block(slice[:], uncompressed_size=t.blk_budget)
+    { ok: true, err_kind: 0, err_msg: "", data: dec, }
+  } catch {
+    OutputLimitExceeded(..) =>
+      { ok: false, err_kind: 2, err_msg: "output limit exceeded", data: b"", }
+    err => { ok: false, err_kind: 3, err_msg: err.to_string(), data: b"", }
+  }
+  ignore(self.reply.resolve(res))
+}
+
+///|
+/// Decompresses an LZ4 Frame v1.6.4 stream, decoding independent blocks and
+/// verifying block XXH32 checksums in parallel across `braid` workers when
+/// there are `>= 2` blocks in a single independent-block frame.
+pub fn decompress_lz4(
+  data : Bytes,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  guard max_output_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument(
+      "lz4: max_output_bytes must be non-negative",
+    )
+  }
+  let pool = @braid.Pool::global()
+  let n = data.length()
+  if pool.threads() <= 1 || n < 15 {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  if read_le_u32_p(data, 0) != @lz4.LZ4_FRAME_MAGIC {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let flg = data[4].to_int()
+  let bd = data[5].to_int()
+  let version = (flg >> 6) & 0x03
+  let block_indep = (flg & 0x20) != 0
+  let has_blk_csum = (flg & 0x10) != 0
+  let has_csize = (flg & 0x08) != 0
+  let has_content_csum = (flg & 0x04) != 0
+  if version != 1 ||
+    !block_indep ||
+    (flg & 0x02) != 0 ||
+    (flg & 0x01) != 0 ||
+    (bd & 0x8F) != 0 {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let blk_max = match (bd >> 4) & 0x07 {
+    4 => 65536
+    5 => 262144
+    6 => 1048576
+    7 => 4194304
+    _ => return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let mut pos = 6
+  let mut expected_csize : UInt64? = None
+  if has_csize {
+    if pos + 8 > n {
+      return @lz4.decompress(data[:], max_output_bytes~)
+    }
+    expected_csize = Some(read_le_u64_p(data, pos))
+    pos += 8
+  }
+  if pos >= n {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let hc_exp = data[pos].to_uint()
+  let hc_act = (@checksum.xxh32(data[4:pos], seed=0U) >> 8) & 0xFFU
+  if hc_exp != hc_act {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  pos += 1
+  if expected_csize is Some(exp_sz) {
+    if exp_sz > max_output_bytes.to_uint64() {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=max_output_bytes,
+        observed=max_output_bytes,
+      )
+    }
+  }
+  let blocks : Array[#(
+    start : Int32,
+    len : Int32,
+    raw : Bool,
+    csum : UInt32,
+  )] = []
+  let mut saw_end = false
+  while pos + 4 <= n {
+    let sz_raw = read_le_u32_p(data, pos)
+    pos += 4
+    if sz_raw == 0U {
+      saw_end = true
+      break
+    }
+    let raw = (sz_raw & 0x80000000U) != 0U
+    let plen = (sz_raw & 0x7FFFFFFFU).reinterpret_as_int()
+    if plen < 0 || plen > n - pos {
+      return @lz4.decompress(data[:], max_output_bytes~)
+    }
+    let b_start = pos
+    pos += plen
+    let mut b_csum : UInt32 = 0U
+    if has_blk_csum {
+      if pos + 4 > n {
+        return @lz4.decompress(data[:], max_output_bytes~)
+      }
+      b_csum = read_le_u32_p(data, pos)
+      pos += 4
+    }
+    blocks.push(#(start = b_start, len = plen, raw~, csum = b_csum))
+  }
+  if !saw_end {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let mut expected_csum : UInt32 = 0U
+  if has_content_csum {
+    if pos + 4 != n {
+      return @lz4.decompress(data[:], max_output_bytes~)
+    }
+    expected_csum = read_le_u32_p(data, pos)
+  } else if pos != n {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  if blocks.length() < 2 {
+    return @lz4.decompress(data[:], max_output_bytes~)
+  }
+  let blk_budget = if blk_max < max_output_bytes {
+    blk_max
+  } else {
+    max_output_bytes
+  }
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let tasks : Array[@braid.Task[ParDecompResult]] = []
+  pool.scope(
+    scope => {
+      for blk in blocks {
+        let #(start~, len~, raw~, csum~) = blk
+        let t_spec : Lz4DecompBlockTask = {
+          src: shared.clone_handle(),
+          start,
+          len,
+          raw,
+          blk_max,
+          blk_budget,
+          has_csum: has_blk_csum,
+          expected_csum: csum,
+        }
+        tasks.push(
+          scope.spawn_task(
+            reply => Lz4DecompBlockWork::{ task: t_spec, reply, },
+          ),
+        )
+      }
+    },
+  )
+  let out : Array[Byte] = []
+  for h in tasks {
+    if h.wait() is Ready(res) {
+      if !res.ok {
+        raise_par_decomp_err(res.err_kind, res.err_msg, max_output_bytes)
+      }
+      if res.data.length() > max_output_bytes - out.length() {
+        raise @compress.CompressError::output_limit_exceeded(
+          limit=max_output_bytes,
+          observed=max_output_bytes,
+        )
+      }
+      for b in res.data {
+        out.push(b)
+      }
+    } else {
+      raise @compress.CompressError::invalid_stream("lz4 worker task cancelled")
+    }
+  }
+  if expected_csize is Some(exp_sz) {
+    if out.length().to_uint64() != exp_sz {
+      raise @compress.CompressError::length_mismatch(
+        "lz4 content size mismatch: expected \{exp_sz}, actual \{out.length()}",
+      )
+    }
+  }
+  let bytes = Bytes::from_array(out)
+  if has_content_csum {
+    let actual = @checksum.xxh32(bytes[:], seed=0U)
+    if actual != expected_csum {
+      raise @compress.CompressError::checksum_mismatch(
+        "lz4 content checksum mismatch: expected \{expected_csum}, actual \{actual}",
+      )
+    }
+  }
+  bytes
+}
+
+///|
+#@braid.send
+priv struct ZstdDecompFrameTask {
+  src : @braid.SharedBytes
+  start : Int32
+  len : Int32
+  has_dict : Bool
+  dict : @braid.SharedBytes
+  max_output_bytes : Int32
+  max_window_bytes : Int32
+}
+
+///|
+#@braid.send
+priv struct ZstdDecompFrameWork {
+  task : ZstdDecompFrameTask
+  reply : @braid.Reply[ParDecompResult]
+}
+
+///|
+impl @braid.Work for ZstdDecompFrameWork with fn run(self, _ctx) {
+  let t = self.task
+  let frame = copy_shared_slice(t.src, t.start, t.len)
+  let res : ParDecompResult = try {
+    let dec = if t.has_dict {
+      let dict_b = t.dict.to_bytes()
+      @zstd.decompress(
+        frame[:],
+        max_output_bytes=t.max_output_bytes,
+        max_window_bytes=t.max_window_bytes,
+        dictionary=dict_b[:],
+      )
+    } else {
+      @zstd.decompress(
+        frame[:],
+        max_output_bytes=t.max_output_bytes,
+        max_window_bytes=t.max_window_bytes,
+      )
+    }
+    { ok: true, err_kind: 0, err_msg: "", data: dec, }
+  } catch {
+    ChecksumMismatch(m) => { ok: false, err_kind: 1, err_msg: m, data: b"", }
+    OutputLimitExceeded(..) =>
+      { ok: false, err_kind: 2, err_msg: "output limit exceeded", data: b"", }
+    err => { ok: false, err_kind: 3, err_msg: err.to_string(), data: b"", }
+  }
+  ignore(self.reply.resolve(res))
+}
+
+///|
+fn scan_zstd_frames(data : Bytes) -> Array[#(start : Int32, len : Int32)]? {
+  let n = data.length()
+  let frames : Array[#(start : Int32, len : Int32)] = []
+  let mut pos = 0
+  while pos < n {
+    if pos + 4 > n {
+      return None
+    }
+    let f_start = pos
+    let magic = read_le_u32_p(data, pos)
+    pos += 4
+    if (magic & 0xFFFFFFF0U) == 0x184D2A50U {
+      if pos + 4 > n {
+        return None
+      }
+      let skip_len = read_le_u32_p(data, pos).to_uint64()
+      pos += 4
+      if skip_len > (n - pos).to_uint64() {
+        return None
+      }
+      pos += skip_len.to_int()
+      continue
+    }
+    if magic != @zstd.ZSTD_FRAME_MAGIC || pos >= n {
+      return None
+    }
+    let fhd = data[pos].to_int()
+    pos += 1
+    let fcs_flag = (fhd >> 6) & 0x03
+    let single_seg = (fhd & 0x20) != 0
+    let reserved = (fhd & 0x08) != 0
+    let has_csum = (fhd & 0x04) != 0
+    let dict_flag = fhd & 0x03
+    if reserved {
+      return None
+    }
+    if !single_seg {
+      pos += 1
+    }
+    let dict_bytes = match dict_flag {
+      0 => 0
+      1 => 1
+      2 => 2
+      _ => 4
+    }
+    let fcs_bytes = match fcs_flag {
+      0 => if single_seg { 1 } else { 0 }
+      1 => 2
+      2 => 4
+      _ => 8
+    }
+    pos += dict_bytes + fcs_bytes
+    if pos > n {
+      return None
+    }
+    let mut last = false
+    while !last {
+      if pos + 3 > n {
+        return None
+      }
+      let bh = data[pos].to_int() | (data[pos + 1].to_int() << 8) |
+        (data[pos + 2].to_int() << 16)
+      pos += 3
+      last = (bh & 1) != 0
+      let btype = (bh >> 1) & 0x03
+      let bsize = bh >> 3
+      if btype == 3 || bsize > 131072 {
+        return None
+      }
+      let plen = if btype == 1 { 1 } else { bsize }
+      if plen > n - pos {
+        return None
+      }
+      pos += plen
+    }
+    if has_csum {
+      if pos + 4 > n {
+        return None
+      }
+      pos += 4
+    }
+    frames.push(#(start = f_start, len = pos - f_start))
+  }
+  Some(frames)
+}
+
+///|
+/// Decompresses a multi-frame RFC 8878 Zstandard stream in parallel across
+/// `braid` workers (zero-global `@zstd.decompress` per frame). Falls back to
+/// single-threaded `@zstd.decompress` for single-frame or malformed streams.
+pub fn decompress_zstd(
+  data : Bytes,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  max_window_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  dictionary? : Bytes,
+) -> Bytes raise @compress.CompressError {
+  guard max_output_bytes >= 0 && max_window_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument(
+      "zstd: negative output/window limit",
+    )
+  }
+  let pool = @braid.Pool::global()
+  let fallback = fn() raise @compress.CompressError {
+    match dictionary {
+      Some(d) =>
+        @zstd.decompress(
+          data[:],
+          max_output_bytes~,
+          max_window_bytes~,
+          dictionary=d[:],
+        )
+      None => @zstd.decompress(data[:], max_output_bytes~, max_window_bytes~)
+    }
+  }
+  if pool.threads() <= 1 || data.length() < 8 {
+    return fallback()
+  }
+  let frames = match scan_zstd_frames(data) {
+    Some(f) if f.length() >= 2 => f
+    _ => return fallback()
+  }
+  let shared = @braid.SharedBytes::from_bytes(data)
+  let (has_dict, shared_dict) = match dictionary {
+    Some(d) => (true, @braid.SharedBytes::from_bytes(d))
+    None => (false, @braid.SharedBytes::empty())
+  }
+  let tasks : Array[@braid.Task[ParDecompResult]] = []
+  pool.scope(
+    scope => {
+      for f in frames {
+        let #(start~, len~) = f
+        let t_spec : ZstdDecompFrameTask = {
+          src: shared.clone_handle(),
+          start,
+          len,
+          has_dict,
+          dict: shared_dict.clone_handle(),
+          max_output_bytes,
+          max_window_bytes,
+        }
+        tasks.push(
+          scope.spawn_task(
+            reply => ZstdDecompFrameWork::{ task: t_spec, reply, },
+          ),
+        )
+      }
+    },
+  )
+  let out : Array[Byte] = []
+  for h in tasks {
+    if h.wait() is Ready(res) {
+      if !res.ok {
+        raise_par_decomp_err(res.err_kind, res.err_msg, max_output_bytes)
+      }
+      if res.data.length() > max_output_bytes - out.length() {
+        raise @compress.CompressError::output_limit_exceeded(
+          limit=max_output_bytes,
+          observed=max_output_bytes,
+        )
+      }
+      for b in res.data {
+        out.push(b)
+      }
+    } else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd worker task cancelled",
+      )
+    }
+  }
+  Bytes::from_array(out)
+}

@@ -1,0 +1,324 @@
+///|
+fn make_zstd_test_data(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  let mut s = 0x98765432FEDCBA01UL
+  for i in 0..<len {
+    if i % 83 < 58 {
+      out[i] = b"{\"component\":\"shell\",\"state\":\"ready\",\"fps\":120,\"msg\":\"hello\"}\n" [i %
+        62]
+    } else {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      out[i] = (s >> 24).to_byte()
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "zstd decodes real /usr/bin/zstd v1.6.0 oracle frames" {
+  let oracle_empty : Bytes = b"\x28\xb5\x2f\xfd\x24\x00\x01\x00\x00\x99\xe9\xd8\x51"
+  let oracle_tiny : Bytes = b"\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00\x68\x65\x6c\x6c\x6f\x20\x7a\x73\x74\x64\x21\xb9\xdf\x62\x20"
+  let oracle_rle : Bytes = b"\x28\xb5\x2f\xfd\x04\x58\x4d\x00\x00\x10\x41\x41\x01\x00\xfb\x2b\x80\x05\x27\x38\xec\x54"
+  let oracle_text_l1 : Bytes = b"\x28\xb5\x2f\xfd\x04\x48\x8d\x02\x00\x74\x04\x54\x68\x65\x20\x71\x75\x69\x63\x6b\x20\x62\x72\x6f\x77\x6e\x20\x66\x6f\x78\x20\x6a\x75\x6d\x70\x73\x20\x6f\x76\x65\x72\x20\x74\x68\x65\x20\x6c\x61\x7a\x79\x20\x64\x6f\x67\x2e\x20\x7b\x22\x6b\x65\x79\x22\x3a\x20\x22\x76\x61\x6c\x75\x65\x22\x2c\x20\x22\x6e\x22\x3a\x20\x34\x32\x7d\x0a\x01\x00\x87\x5d\x28\x7d\x88\x02\x97\x57\xdc\x19"
+  let oracle_text_l19 : Bytes = b"\x28\xb5\x2f\xfd\x04\x68\x8d\x02\x00\x74\x04\x54\x68\x65\x20\x71\x75\x69\x63\x6b\x20\x62\x72\x6f\x77\x6e\x20\x66\x6f\x78\x20\x6a\x75\x6d\x70\x73\x20\x6f\x76\x65\x72\x20\x74\x68\x65\x20\x6c\x61\x7a\x79\x20\x64\x6f\x67\x2e\x20\x7b\x22\x6b\x65\x79\x22\x3a\x20\x22\x76\x61\x6c\x75\x65\x22\x2c\x20\x22\x6e\x22\x3a\x20\x34\x32\x7d\x0a\x01\x00\x87\x5d\x28\x7d\x88\x02\x97\x57\xdc\x19"
+  let oracle_nocheck : Bytes = b"\x28\xb5\x2f\xfd\x00\x58\xdd\x00\x00\xa0\x6e\x6f\x20\x63\x68\x65\x63\x6b\x73\x75\x6d\x20\x73\x74\x72\x65\x61\x6d\x21\x20\x01\x00\x82\x5c\x35\x99"
+
+  assert_eq(@zstd.decompress(oracle_empty[:]), b"")
+  assert_eq(@zstd.decompress(oracle_tiny[:]), b"hello zstd!")
+  assert_eq(@zstd.decompress(oracle_rle[:]), b"A".repeat(1024))
+  let expected_text = b"The quick brown fox jumps over the lazy dog. {\"key\": \"value\", \"n\": 42}\n".repeat(
+    64,
+  )
+  assert_eq(@zstd.decompress(oracle_text_l1[:]), expected_text)
+  assert_eq(@zstd.decompress(oracle_text_l19[:]), expected_text)
+  assert_eq(
+    @zstd.decompress(oracle_nocheck[:]),
+    b"no checksum stream! ".repeat(30),
+  )
+}
+
+///|
+test "zstd encoder roundtrip, multi-block, multi-frame, skippable, errors, and fuzz" {
+  let multi = make_zstd_test_data(200000)
+  for src in [
+    b"",
+    b"x",
+    b"hello zstd roundtrip!",
+    b"Q".repeat(2048),
+    b"{\"a\":1,\"b\":2,\"c\":\"hello world\"}\n".repeat(100),
+    make_zstd_test_data(4096),
+    multi,
+  ] {
+    let comp = @zstd.compress(src[:])
+    let dec = @zstd.decompress(comp[:])
+    assert_eq(dec, src)
+  }
+
+  let f1 = @zstd.compress(b"first zstd frame " [:], content_checksum=false)
+  let f2 = @zstd.compress(b"second zstd frame!" [:], content_checksum=true)
+  let concat : Array[Byte] = [
+    b'\x50',
+    b'\x2A',
+    b'\x4D',
+    b'\x18',
+    b'\x02',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'h',
+    b'i',
+  ]
+  for b in f1 {
+    concat.push(b)
+  }
+  for b in f2 {
+    concat.push(b)
+  }
+  assert_eq(
+    @zstd.decompress(Bytes::from_array(concat)[:]),
+    b"first zstd frame second zstd frame!",
+  )
+
+  let bad = Array::from_iter(f2.iter())
+  bad[bad.length() - 1] = bad[bad.length() - 1] ^ b'\xFF'
+  let mut caught_cs = false
+  let _ = @zstd.decompress(Bytes::from_array(bad)[:]) catch {
+    ChecksumMismatch(_) => {
+      caught_cs = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_cs)
+
+  let big = @zstd.compress(b"Z".repeat(4096)[:])
+  let mut bombed = false
+  let _ = @zstd.decompress(big[:], max_output_bytes=64) catch {
+    OutputLimitExceeded(..) => {
+      bombed = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bombed)
+
+  let sample = @zstd.compress(make_zstd_test_data(4096)[:])
+  let mut seed = 0x55AA33CC11223344UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(sample.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @zstd.decompress(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=8192,
+        max_window_bytes=8192,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+test "zstd multi-level encoding (1/3/6/9) and streaming StreamEncoder" {
+  let src = make_zstd_test_data(260000)
+  for lvl in [1, 3, 6, 9] {
+    let comp = @zstd.compress(src[:], level=lvl)
+    assert_true(comp.length() < src.length())
+    assert_eq(@zstd.decompress(comp[:]), src)
+  }
+  let enc = @zstd.StreamEncoder::new(level=3, content_checksum=true)
+  let mut pos = 0
+  let mut step = 100
+  while pos < src.length() {
+    let end = if pos + step < src.length() { pos + step } else { src.length() }
+    enc.write(src[pos:end])
+    pos = end
+    step = (step * 7 + 53) % 40000 + 1
+  }
+  let streamed = enc.finish()
+  assert_eq(@zstd.decompress(streamed[:]), src)
+}
+
+///|
+test "zstd optimal levels (15/19), raw dictionary, StreamDecoder, malformed vectors, and 10k stream fuzz" {
+  let src = make_zstd_test_data(65536)
+  let c9 = @zstd.compress(src[:], level=9)
+  let c15 = @zstd.compress(src[:], level=15)
+  let c19 = @zstd.compress(src[:], level=19)
+  assert_eq(@zstd.decompress(c15[:]), src)
+  assert_eq(@zstd.decompress(c19[:]), src)
+  assert_true(c19.length() <= c9.length() + c9.length() / 100)
+
+  let dict = b"{\"component\":\"shell\",\"state\":\"ready\",\"fps\":120,\"msg\":\"hello\",\"window_id\":42,\"opacity\":0.95}\n".repeat(
+    16,
+  )
+  let small = b"{\"component\":\"shell\",\"state\":\"ready\",\"fps\":120,\"msg\":\"hello\",\"window_id\":99,\"opacity\":0.95}\n"
+  let c_no_dict = @zstd.compress(small[:], level=6)
+  let c_dict = @zstd.compress(small[:], level=6, dictionary=dict[:])
+  assert_true(c_dict.length() < c_no_dict.length())
+  assert_eq(@zstd.decompress(c_dict[:], dictionary=dict[:]), small)
+
+  let denc = @zstd.StreamEncoder::new(level=3, dictionary=dict[:])
+  denc.write(small[:30])
+  denc.write(small[30:])
+  let dstream = denc.finish()
+  let ddec = @zstd.StreamDecoder::new(dictionary=dict[:])
+  let dout : Array[Byte] = []
+  for i in 0..<dstream.length() {
+    let ch = ddec.push(dstream[i:i + 1])
+    for b in ch {
+      dout.push(b)
+    }
+  }
+  ddec.finish()
+  assert_eq(Bytes::from_array(dout), small)
+
+  let multi_in = make_zstd_test_data(200000)
+  let f1 = @zstd.compress(multi_in[:100000], level=3, content_checksum=true)
+  let f2 = @zstd.compress(multi_in[100000:], level=15, content_checksum=false)
+  let combo : Array[Byte] = [
+    b'\x50',
+    b'\x2A',
+    b'\x4D',
+    b'\x18',
+    b'\x04',
+    b'\x00',
+    b'\x00',
+    b'\x00',
+    b'm',
+    b'e',
+    b't',
+    b'a',
+  ]
+  for b in f1 {
+    combo.push(b)
+  }
+  for b in f2 {
+    combo.push(b)
+  }
+  let combo_b = Bytes::from_array(combo)
+  let sdec = @zstd.StreamDecoder::new()
+  let sout : Array[Byte] = []
+  let mut pos = 0
+  let mut step = 1
+  while pos < combo_b.length() {
+    let end = if pos + step < combo_b.length() {
+      pos + step
+    } else {
+      combo_b.length()
+    }
+    let ch = sdec.push(combo_b[pos:end])
+    for b in ch {
+      sout.push(b)
+    }
+    pos = end
+    step = (step * 11 + 7) % 1024 + 1
+  }
+  sdec.finish()
+  assert_eq(Bytes::from_array(sout), multi_in)
+
+  let mut bad_res = false
+  let _ = @zstd.decompress(b"\x28\xB5\x2F\xFD\x28\x00\x01\x00\x00" [:]) catch {
+    InvalidHeader(_) => {
+      bad_res = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_res)
+
+  let mut bad_win = false
+  let _ = @zstd.decompress(
+    b"\x28\xB5\x2F\xFD\x00\xF8\x01\x00\x00" [:],
+    max_window_bytes=1048576,
+  ) catch {
+    OutputLimitExceeded(..) => {
+      bad_win = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_win)
+
+  let mut bad_dict = false
+  let _ = @zstd.decompress(
+    b"\x28\xB5\x2F\xFD\x23\x01\x00\x00\x00\x00\x01\x00\x00" [:],
+  ) catch {
+    DictionaryRequired => {
+      bad_dict = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_dict)
+
+  // RFC 8878 §3.1.1.2: compressed block (btype=2) exceeding 128 KiB (131072) must be rejected
+  // bh = last(1) | (btype=2 << 1) | (131073 << 3) = 0x10000D -> LE bytes: 0x0D, 0x00, 0x10
+  let oversized_comp = b"\x28\xB5\x2F\xFD\x20\x00\x0D\x00\x10"
+  let mut bad_comp_oneshot = false
+  let _ = @zstd.decompress(oversized_comp[:]) catch {
+    InvalidStream(_) => {
+      bad_comp_oneshot = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_comp_oneshot)
+
+  let mut bad_comp_stream = false
+  let s_over = @zstd.StreamDecoder::new()
+  let _ = s_over.push(oversized_comp[:]) catch {
+    InvalidStream(_) => {
+      bad_comp_stream = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_comp_stream)
+
+  let tdec = @zstd.StreamDecoder::new()
+  let _ = tdec.push(f1[:f1.length() / 2])
+  let mut saw_trunc = false
+  tdec.finish() catch {
+    Truncated(_) => saw_trunc = true
+    _ => ()
+  }
+  assert_true(saw_trunc)
+
+  let sample = @zstd.compress(make_zstd_test_data(2048)[:])
+  let mut seed = 0x3141592653589793UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(sample.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    let chunk_sz = iter % 64 + 1
+    try {
+      let dec = @zstd.StreamDecoder::new(
+        max_output_bytes=4096,
+        max_window_bytes=4096,
+      )
+      let bs = Bytes::from_array(buf)
+      let mut p = 0
+      while p < max_len {
+        let e = if p + chunk_sz < max_len { p + chunk_sz } else { max_len }
+        let _ = dec.push(bs[p:e])
+        p = e
+      }
+      dec.finish()
+    } catch {
+      _ => ()
+    }
+  }
+}

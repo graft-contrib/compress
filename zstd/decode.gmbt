@@ -1,0 +1,859 @@
+///|
+pub const ZSTD_FRAME_MAGIC : UInt32 = 0xFD2FB528U
+
+///|
+const ZSTD_SKIPPABLE_MAGIC_BASE : UInt32 = 0x184D2A50U
+
+///|
+const ZSTD_SKIPPABLE_MAGIC_MASK : UInt32 = 0xFFFFFFF0U
+
+///|
+const ZSTD_BLOCK_MAX_SIZE : Int32 = 131072
+
+///|
+fn decode_literals_section(blk : BytesView, prev_huff : HuffDecodeTable?) -> #(
+  literals : Array[Byte],
+  seq_off : Int32,
+  next_huff : HuffDecodeTable?,
+) raise @compress.CompressError {
+  guard blk.length() > 0 else {
+    raise @compress.CompressError::truncated("zstd: empty literals section")
+  }
+  let b0 = blk[0].to_int()
+  let lit_type = b0 & 0x03
+  let size_fmt = (b0 >> 2) & 0x03
+  let out : Array[Byte] = []
+  if lit_type == 0 || lit_type == 1 {
+    let #(regen_size~, hdr_len~) = match size_fmt {
+      0 | 2 => #(regen_size = b0 >> 3, hdr_len = 1)
+      1 => {
+        guard blk.length() >= 2 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 2-byte literal header",
+          )
+        }
+        #(regen_size = (b0 >> 4) | (blk[1].to_int() << 4), hdr_len = 2)
+      }
+      _ => {
+        guard blk.length() >= 3 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 3-byte literal header",
+          )
+        }
+        #(
+          regen_size = (b0 >> 4) | (blk[1].to_int() << 4) |
+            (blk[2].to_int() << 12),
+          hdr_len = 3,
+        )
+      }
+    }
+    if lit_type == 0 {
+      guard hdr_len + regen_size <= blk.length() else {
+        raise @compress.CompressError::truncated("zstd: truncated raw literals")
+      }
+      for i in 0..<regen_size {
+        out.push(blk[hdr_len + i])
+      }
+      #(literals = out, seq_off = hdr_len + regen_size, next_huff = prev_huff)
+    } else {
+      guard hdr_len + 1 <= blk.length() else {
+        raise @compress.CompressError::truncated("zstd: truncated RLE literal")
+      }
+      let ch = blk[hdr_len]
+      for _ in 0..<regen_size {
+        out.push(ch)
+      }
+      #(literals = out, seq_off = hdr_len + 1, next_huff = prev_huff)
+    }
+  } else {
+    let #(single_stream~, regen_size~, comp_size~, hdr_len~) = match size_fmt {
+      0 => {
+        guard blk.length() >= 3 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 3-byte compressed literal header",
+          )
+        }
+        let v = zstd_read_le_u24(blk, 0)
+        #(
+          single_stream = true,
+          regen_size = (v >> 4) & 0x3FF,
+          comp_size = (v >> 14) & 0x3FF,
+          hdr_len = 3,
+        )
+      }
+      1 => {
+        guard blk.length() >= 3 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 3-byte compressed literal header",
+          )
+        }
+        let v = zstd_read_le_u24(blk, 0)
+        #(
+          single_stream = false,
+          regen_size = (v >> 4) & 0x3FF,
+          comp_size = (v >> 14) & 0x3FF,
+          hdr_len = 3,
+        )
+      }
+      2 => {
+        guard blk.length() >= 4 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 4-byte compressed literal header",
+          )
+        }
+        let v = zstd_read_le_u32(blk, 0)
+        #(
+          single_stream = false,
+          regen_size = ((v >> 4) & 0x3FFFU).reinterpret_as_int(),
+          comp_size = ((v >> 18) & 0x3FFFU).reinterpret_as_int(),
+          hdr_len = 4,
+        )
+      }
+      _ => {
+        guard blk.length() >= 5 else {
+          raise @compress.CompressError::truncated(
+            "zstd: truncated 5-byte compressed literal header",
+          )
+        }
+        let v = zstd_read_le_u32(blk, 0)
+        let b4 = blk[4].to_int()
+        #(
+          single_stream = false,
+          regen_size = ((v >> 4) & 0x3FFFFU).reinterpret_as_int(),
+          comp_size = ((v >> 22) & 0x3FFU).reinterpret_as_int() | (b4 << 10),
+          hdr_len = 5,
+        )
+      }
+    }
+    guard hdr_len + comp_size <= blk.length() else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated compressed literals payload",
+      )
+    }
+    let payload = blk[hdr_len:hdr_len + comp_size]
+    let #(huff_table~, stream_off~) = if lit_type == 2 {
+      let #(table~, consumed~) = read_huff_table(payload)
+      #(huff_table = table, stream_off = consumed)
+    } else {
+      guard prev_huff is Some(t) else {
+        raise @compress.CompressError::invalid_stream(
+          "zstd: treeless literals without prior Huffman table",
+        )
+      }
+      #(huff_table = t, stream_off = 0)
+    }
+    guard stream_off < comp_size else {
+      raise @compress.CompressError::truncated(
+        "zstd: missing Huffman literal stream",
+      )
+    }
+    let stream = payload[stream_off:]
+    if single_stream {
+      huff_decode_1stream(huff_table, stream, out, regen_size)
+    } else {
+      huff_decode_4streams(huff_table, stream, out, regen_size)
+    }
+    #(
+      literals = out,
+      seq_off = hdr_len + comp_size,
+      next_huff = Some(huff_table),
+    )
+  }
+}
+
+///|
+fn select_fse_table(
+  mode : Int32,
+  data : BytesView,
+  pos : Int32,
+  predef : FseDecodeTable,
+  prev : FseDecodeTable?,
+  max_sym : Int32,
+  max_log : Int32,
+) -> #(table : FseDecodeTable, next_pos : Int32) raise @compress.CompressError {
+  match mode {
+    0 => #(table = predef, next_pos = pos)
+    1 => {
+      guard pos < data.length() else {
+        raise @compress.CompressError::truncated("zstd: truncated RLE FSE sym")
+      }
+      let sym = data[pos].to_int()
+      guard sym <= max_sym else {
+        raise @compress.CompressError::invalid_stream(
+          "zstd: RLE FSE symbol out of range",
+        )
+      }
+      #(table = build_fse_rle_table(sym), next_pos = pos + 1)
+    }
+    2 => {
+      let #(counts~, accuracy_log~, consumed~) = read_fse_n_count(
+        data[pos:],
+        max_sym,
+        max_log,
+      )
+      #(
+        table = build_fse_decode_table(counts, accuracy_log),
+        next_pos = pos + consumed,
+      )
+    }
+    _ => {
+      guard prev is Some(t) else {
+        raise @compress.CompressError::invalid_stream(
+          "zstd: Repeat_Mode FSE without prior table",
+        )
+      }
+      #(table = t, next_pos = pos)
+    }
+  }
+}
+
+///|
+priv struct FrameState {
+  single_segment : Bool
+  window_size : Int64
+  has_csum : Bool
+  expected_fcs : UInt64?
+  dict_content : Bytes
+  mut prev_huff : HuffDecodeTable?
+  mut prev_ll : FseDecodeTable?
+  mut prev_of : FseDecodeTable?
+  mut prev_ml : FseDecodeTable?
+  mut rep1 : Int32
+  mut rep2 : Int32
+  mut rep3 : Int32
+}
+
+///|
+fn init_frame_state(
+  fhd : Int32,
+  window_size : Int64,
+  dict_id : UInt32,
+  expected_fcs : UInt64?,
+  dict : ParsedDict?,
+) -> FrameState raise @compress.CompressError {
+  let single_segment = (fhd & 0x20) != 0
+  let has_csum = (fhd & 0x04) != 0
+  if dict_id != 0U {
+    guard dict is Some(d) else {
+      raise @compress.CompressError::dictionary_required()
+    }
+    if d.dict_id != 0U && d.dict_id != dict_id {
+      raise @compress.CompressError::dictionary_mismatch()
+    }
+  }
+  match dict {
+    Some(d) =>
+      {
+        single_segment,
+        window_size,
+        has_csum,
+        expected_fcs,
+        dict_content: d.content,
+        prev_huff: d.huff,
+        prev_ll: d.ll,
+        prev_of: d.of_tbl,
+        prev_ml: d.ml,
+        rep1: d.rep1,
+        rep2: d.rep2,
+        rep3: d.rep3,
+      }
+    None =>
+      {
+        single_segment,
+        window_size,
+        has_csum,
+        expected_fcs,
+        dict_content: b"",
+        prev_huff: None,
+        prev_ll: None,
+        prev_of: None,
+        prev_ml: None,
+        rep1: 1,
+        rep2: 4,
+        rep3: 8,
+      }
+  }
+}
+
+///|
+fn decode_compressed_block_into(
+  st : FrameState,
+  blk : BytesView,
+  history : Array[Byte],
+  hist_len : Int32,
+  blk_out : Array[Byte],
+  rem_output_budget : Int32,
+) using (tabs : ZstdDecTables) -> Unit raise @compress.CompressError {
+  let #(literals~, seq_off~, next_huff~) = decode_literals_section(
+    blk,
+    st.prev_huff,
+  )
+  st.prev_huff = next_huff
+  let seq_data = blk[seq_off:]
+  guard seq_data.length() > 0 else {
+    raise @compress.CompressError::truncated("zstd: missing sequences section")
+  }
+  let mut sp = 0
+  let b0 = seq_data[sp].to_int()
+  sp += 1
+  let num_seq = if b0 == 0 {
+    0
+  } else if b0 < 128 {
+    b0
+  } else if b0 < 255 {
+    guard sp < seq_data.length() else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated 2-byte sequence count",
+      )
+    }
+    let b1 = seq_data[sp].to_int()
+    sp += 1
+    ((b0 - 128) << 8) + b1
+  } else {
+    guard sp + 2 <= seq_data.length() else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated 3-byte sequence count",
+      )
+    }
+    let lo = seq_data[sp].to_int()
+    let hi = seq_data[sp + 1].to_int()
+    sp += 2
+    lo + (hi << 8) + 0x7F00
+  }
+  let dict_len = st.dict_content.length()
+  let max_window_bound = if st.window_size > dict_len.to_int64() {
+    st.window_size
+  } else {
+    dict_len.to_int64()
+  }
+  if num_seq == 0 {
+    let lit_len = literals.length()
+    guard lit_len <= ZSTD_BLOCK_MAX_SIZE else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: decoded block exceeds 128 KiB",
+      )
+    }
+    guard lit_len <= rem_output_budget else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=rem_output_budget,
+        observed=lit_len,
+      )
+    }
+    for b in literals {
+      blk_out.push(b)
+    }
+    return
+  }
+  guard sp < seq_data.length() else {
+    raise @compress.CompressError::truncated(
+      "zstd: missing symbol compression modes",
+    )
+  }
+  let modes = seq_data[sp].to_int()
+  sp += 1
+  let ll_mode = (modes >> 6) & 0x03
+  let of_mode = (modes >> 4) & 0x03
+  let ml_mode = (modes >> 2) & 0x03
+  guard (modes & 0x03) == 0 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: reserved symbol mode bits set",
+    )
+  }
+  let #(table = ll_tbl, next_pos = sp1) = select_fse_table(
+    ll_mode,
+    seq_data,
+    sp,
+    tabs.predef_ll,
+    st.prev_ll,
+    35,
+    9,
+  )
+  let #(table = of_tbl, next_pos = sp2) = select_fse_table(
+    of_mode,
+    seq_data,
+    sp1,
+    tabs.predef_of,
+    st.prev_of,
+    31,
+    8,
+  )
+  let #(table = ml_tbl, next_pos = sp3) = select_fse_table(
+    ml_mode,
+    seq_data,
+    sp2,
+    tabs.predef_ml,
+    st.prev_ml,
+    52,
+    9,
+  )
+  st.prev_ll = Some(ll_tbl)
+  st.prev_of = Some(of_tbl)
+  st.prev_ml = Some(ml_tbl)
+
+  given _br : RevBitReader = RevBitReader::new(seq_data[sp3:])
+  let mut ll_state = rev_read_bits(ll_tbl.accuracy_log).reinterpret_as_int()
+  let mut of_state = rev_read_bits(of_tbl.accuracy_log).reinterpret_as_int()
+  let mut ml_state = rev_read_bits(ml_tbl.accuracy_log).reinterpret_as_int()
+  let mut lit_pos = 0
+  let mut rep1 = st.rep1
+  let mut rep2 = st.rep2
+  let mut rep3 = st.rep3
+  for si in 0..<num_seq {
+    let of_code = of_tbl.symbols[of_state]
+    let ml_code = ml_tbl.symbols[ml_state]
+    let ll_code = ll_tbl.symbols[ll_state]
+    guard ll_code >= 0 && ll_code <= 35 else {
+      raise @compress.CompressError::invalid_stream("zstd: invalid LL code")
+    }
+    guard ml_code >= 0 && ml_code <= 52 else {
+      raise @compress.CompressError::invalid_stream("zstd: invalid ML code")
+    }
+    guard of_code >= 0 && of_code <= 31 else {
+      raise @compress.CompressError::invalid_stream("zstd: invalid OF code")
+    }
+    let of_extra = rev_read_bits(of_code).reinterpret_as_int()
+    let offset_val = (1 << of_code) + of_extra
+    let ml_extra = rev_read_bits(
+      tabs.ml_extra_bits[ml_code],
+    ).reinterpret_as_int()
+    let match_len = tabs.ml_baselines[ml_code] + ml_extra
+    let ll_extra = rev_read_bits(
+      tabs.ll_extra_bits[ll_code],
+    ).reinterpret_as_int()
+    let lit_len = tabs.ll_baselines[ll_code] + ll_extra
+    if si < num_seq - 1 {
+      let ll_nb = ll_tbl.nb_bits[ll_state]
+      ll_state = ll_tbl.new_state_base[ll_state] +
+        rev_read_bits(ll_nb).reinterpret_as_int()
+      let ml_nb = ml_tbl.nb_bits[ml_state]
+      ml_state = ml_tbl.new_state_base[ml_state] +
+        rev_read_bits(ml_nb).reinterpret_as_int()
+      let of_nb = of_tbl.nb_bits[of_state]
+      of_state = of_tbl.new_state_base[of_state] +
+        rev_read_bits(of_nb).reinterpret_as_int()
+    }
+    let offset = if offset_val > 3 {
+      let off = offset_val - 3
+      rep3 = rep2
+      rep2 = rep1
+      rep1 = off
+      off
+    } else if lit_len > 0 {
+      match offset_val {
+        1 => rep1
+        2 => {
+          let off = rep2
+          rep2 = rep1
+          rep1 = off
+          off
+        }
+        _ => {
+          let off = rep3
+          rep3 = rep2
+          rep2 = rep1
+          rep1 = off
+          off
+        }
+      }
+    } else {
+      match offset_val {
+        1 => {
+          let off = rep2
+          rep2 = rep1
+          rep1 = off
+          off
+        }
+        2 => {
+          let off = rep3
+          rep3 = rep2
+          rep2 = rep1
+          rep1 = off
+          off
+        }
+        _ => {
+          let off = rep1 - 1
+          guard off > 0 else {
+            raise @compress.CompressError::invalid_stream(
+              "zstd: repeat offset underflow",
+            )
+          }
+          rep3 = rep2
+          rep2 = rep1
+          rep1 = off
+          off
+        }
+      }
+    }
+    guard lit_len >= 0 && lit_pos + lit_len <= literals.length() else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: sequence literal overflow",
+      )
+    }
+    guard lit_len <= rem_output_budget - blk_out.length() else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=rem_output_budget,
+        observed=rem_output_budget,
+      )
+    }
+    guard lit_len <= ZSTD_BLOCK_MAX_SIZE - blk_out.length() else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: decoded block exceeds 128 KiB",
+      )
+    }
+    for i in 0..<lit_len {
+      blk_out.push(literals[lit_pos + i])
+    }
+    lit_pos += lit_len
+    let cur = blk_out.length()
+    let avail = cur.to_int64() + hist_len.to_int64() + dict_len.to_int64()
+    guard offset > 0 && offset.to_int64() <= avail else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: invalid match offset \{offset} (avail=\{avail})",
+      )
+    }
+    if !st.single_segment && offset.to_int64() > max_window_bound {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: match offset \{offset} exceeds window size \{max_window_bound}",
+      )
+    }
+    guard match_len <= rem_output_budget - cur else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=rem_output_budget,
+        observed=rem_output_budget,
+      )
+    }
+    guard match_len <= ZSTD_BLOCK_MAX_SIZE - cur else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: decoded block exceeds 128 KiB",
+      )
+    }
+    for _ in 0..<match_len {
+      let c = blk_out.length()
+      let b = if offset <= c {
+        blk_out[c - offset]
+      } else {
+        let rem = offset - c
+        if rem <= hist_len {
+          history[hist_len - rem]
+        } else {
+          st.dict_content[dict_len - (rem - hist_len)]
+        }
+      }
+      blk_out.push(b)
+    }
+  }
+  let rem_lit = literals.length() - lit_pos
+  if rem_lit > 0 {
+    guard rem_lit <= rem_output_budget - blk_out.length() else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=rem_output_budget,
+        observed=rem_output_budget,
+      )
+    }
+    guard rem_lit <= ZSTD_BLOCK_MAX_SIZE - blk_out.length() else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: decoded block exceeds 128 KiB",
+      )
+    }
+    for i in 0..<rem_lit {
+      blk_out.push(literals[lit_pos + i])
+    }
+  }
+  st.rep1 = rep1
+  st.rep2 = rep2
+  st.rep3 = rep3
+}
+
+///|
+fn parse_zstd_frame_header(
+  data : BytesView,
+  start_pos : Int32,
+  max_window_bytes : Int32,
+) -> #(
+  fhd : Int32,
+  window_size : Int64,
+  dict_id : UInt32,
+  expected_fcs : UInt64?,
+  next_pos : Int32,
+) raise @compress.CompressError {
+  let n = data.length()
+  let mut pos = start_pos
+  guard pos < n else {
+    raise @compress.CompressError::truncated(
+      "zstd: missing frame header descriptor",
+    )
+  }
+  let fhd = data[pos].to_int()
+  pos += 1
+  let fcs_flag = (fhd >> 6) & 0x03
+  let single_segment = (fhd & 0x20) != 0
+  let reserved = (fhd & 0x08) != 0
+  let dict_flag = fhd & 0x03
+  guard !reserved else {
+    raise @compress.CompressError::invalid_header(
+      "zstd: reserved descriptor bit set",
+    )
+  }
+  let mut window_size = 0L
+  if !single_segment {
+    guard pos < n else {
+      raise @compress.CompressError::truncated(
+        "zstd: missing window descriptor",
+      )
+    }
+    let wd = data[pos].to_int()
+    pos += 1
+    let exponent = (wd >> 3) & 0x1F
+    let mantissa = wd & 0x07
+    let win_log = 10 + exponent
+    let win_base = 1L << win_log
+    window_size = win_base + (win_base >> 3) * mantissa.to_int64()
+  }
+  let dict_id_bytes = match dict_flag {
+    0 => 0
+    1 => 1
+    2 => 2
+    _ => 4
+  }
+  let mut dict_id : UInt32 = 0U
+  if dict_id_bytes > 0 {
+    guard pos + dict_id_bytes <= n else {
+      raise @compress.CompressError::truncated("zstd: truncated dict id")
+    }
+    for i in 0..<dict_id_bytes {
+      dict_id = dict_id | (data[pos + i].to_uint() << (i * 8))
+    }
+    pos += dict_id_bytes
+  }
+  let fcs_bytes = match fcs_flag {
+    0 => if single_segment { 1 } else { 0 }
+    1 => 2
+    2 => 4
+    _ => 8
+  }
+  let mut expected_fcs : UInt64? = None
+  if fcs_bytes > 0 {
+    guard pos + fcs_bytes <= n else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated frame content size",
+      )
+    }
+    let fcs = match fcs_bytes {
+      1 => data[pos].to_uint64()
+      2 => zstd_read_le_u16(data, pos).to_uint64() + 256UL
+      4 => zstd_read_le_u32(data, pos).to_uint64()
+      _ => zstd_read_le_u64(data, pos)
+    }
+    pos += fcs_bytes
+    expected_fcs = Some(fcs)
+    if single_segment {
+      window_size = fcs.reinterpret_as_int64()
+    }
+  }
+  guard window_size >= 0L && window_size <= max_window_bytes.to_int64() else {
+    raise @compress.CompressError::output_limit_exceeded(
+      limit=max_window_bytes,
+      observed=max_window_bytes,
+    )
+  }
+  #(fhd~, window_size~, dict_id~, expected_fcs~, next_pos = pos)
+}
+
+///|
+/// Decompresses a standard RFC 8878 Zstandard stream (supports single/multi-frame,
+/// skippable frames, formatted & raw dictionaries, Raw/RLE/Compressed blocks,
+/// Huffman literals, FSE sequences, repeat offsets, and XXH64 content checksum
+/// verification). Zero module-level `let` heap globals — safe across `braid` workers.
+pub fn decompress(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  max_window_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  dictionary? : BytesView,
+) -> Bytes raise @compress.CompressError {
+  guard max_output_bytes >= 0 && max_window_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument(
+      "zstd: negative output/window limit",
+    )
+  }
+  let n = data.length()
+  guard n >= 4 else {
+    raise @compress.CompressError::truncated("zstd: input shorter than magic")
+  }
+  given _tabs : ZstdDecTables = make_zstd_dec_tables()
+  let parsed_dict : ParsedDict? = match dictionary {
+    Some(d) => Some(parse_zstd_dict(d))
+    None => None
+  }
+  let all_out : Array[Byte] = []
+  let mut pos = 0
+  while pos < n {
+    guard pos + 4 <= n else {
+      raise @compress.CompressError::truncated("zstd: truncated frame magic")
+    }
+    let magic = zstd_read_le_u32(data, pos)
+    pos += 4
+    if (magic & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE {
+      guard pos + 4 <= n else {
+        raise @compress.CompressError::truncated(
+          "zstd: truncated skippable frame size",
+        )
+      }
+      let skip_len = zstd_read_le_u32(data, pos).to_uint64()
+      pos += 4
+      guard skip_len <= (n - pos).to_uint64() else {
+        raise @compress.CompressError::truncated(
+          "zstd: truncated skippable frame payload",
+        )
+      }
+      pos += skip_len.to_int()
+      continue
+    }
+    guard magic == ZSTD_FRAME_MAGIC else {
+      raise @compress.CompressError::invalid_header("zstd: bad frame magic")
+    }
+    let #(
+      fhd~,
+      window_size~,
+      dict_id~,
+      expected_fcs~,
+      next_pos~,
+    ) = parse_zstd_frame_header(data, pos, max_window_bytes)
+    pos = next_pos
+
+    let st = init_frame_state(
+      fhd,
+      window_size,
+      dict_id,
+      expected_fcs,
+      parsed_dict,
+    )
+    let frame_start = all_out.length()
+    let mut last_block = false
+    let blk_out : Array[Byte] = []
+    let frame_hist : Array[Byte] = []
+
+    while !last_block {
+      guard pos + 3 <= n else {
+        raise @compress.CompressError::truncated("zstd: truncated block header")
+      }
+      let bh = zstd_read_le_u24(data, pos)
+      pos += 3
+      last_block = (bh & 1) != 0
+      let block_type = (bh >> 1) & 0x03
+      let block_size = bh >> 3
+      let before_blk = all_out.length()
+      match block_type {
+        0 => {
+          guard block_size <= ZSTD_BLOCK_MAX_SIZE else {
+            raise @compress.CompressError::invalid_stream(
+              "zstd: raw block exceeds 128 KiB",
+            )
+          }
+          guard pos + block_size <= n else {
+            raise @compress.CompressError::truncated(
+              "zstd: truncated raw block",
+            )
+          }
+          guard block_size <= max_output_bytes - before_blk else {
+            raise @compress.CompressError::output_limit_exceeded(
+              limit=max_output_bytes,
+              observed=max_output_bytes,
+            )
+          }
+          for i in 0..<block_size {
+            let b = data[pos + i]
+            all_out.push(b)
+            frame_hist.push(b)
+          }
+          pos += block_size
+        }
+        1 => {
+          guard block_size <= ZSTD_BLOCK_MAX_SIZE else {
+            raise @compress.CompressError::invalid_stream(
+              "zstd: RLE block exceeds 128 KiB",
+            )
+          }
+          guard pos + 1 <= n else {
+            raise @compress.CompressError::truncated(
+              "zstd: truncated RLE block",
+            )
+          }
+          guard block_size <= max_output_bytes - before_blk else {
+            raise @compress.CompressError::output_limit_exceeded(
+              limit=max_output_bytes,
+              observed=max_output_bytes,
+            )
+          }
+          let ch = data[pos]
+          pos += 1
+          for _ in 0..<block_size {
+            all_out.push(ch)
+            frame_hist.push(ch)
+          }
+        }
+        2 => {
+          guard block_size <= ZSTD_BLOCK_MAX_SIZE else {
+            raise @compress.CompressError::invalid_stream(
+              "zstd: compressed block exceeds 128 KiB",
+            )
+          }
+          guard pos + block_size <= n else {
+            raise @compress.CompressError::truncated(
+              "zstd: truncated compressed block",
+            )
+          }
+          let blk = data[pos:pos + block_size]
+          pos += block_size
+          blk_out.clear()
+          decode_compressed_block_into(
+            st,
+            blk,
+            frame_hist,
+            frame_hist.length(),
+            blk_out,
+            max_output_bytes - before_blk,
+          )
+          for b in blk_out {
+            all_out.push(b)
+            frame_hist.push(b)
+          }
+        }
+        _ =>
+          raise @compress.CompressError::invalid_stream(
+            "zstd: reserved block type",
+          )
+      }
+    }
+
+    let frame_len = all_out.length() - frame_start
+    if st.expected_fcs is Some(exp_len) {
+      guard frame_len.to_uint64() == exp_len else {
+        raise @compress.CompressError::length_mismatch(
+          "zstd: expected \{exp_len} bytes, actual \{frame_len}",
+        )
+      }
+    }
+    if st.has_csum {
+      guard pos + 4 <= n else {
+        raise @compress.CompressError::truncated(
+          "zstd: truncated content checksum",
+        )
+      }
+      let expected_cs = zstd_read_le_u32(data, pos)
+      pos += 4
+      let actual_cs = (@checksum.xxh64_array(
+        all_out,
+        frame_start,
+        frame_len,
+        seed=0UL,
+      ) &
+        0xFFFFFFFFUL).to_uint()
+      guard expected_cs == actual_cs else {
+        raise @compress.CompressError::checksum_mismatch(
+          "zstd: expected \{expected_cs}, actual \{actual_cs}",
+        )
+      }
+    }
+  }
+  Bytes::from_array(all_out)
+}

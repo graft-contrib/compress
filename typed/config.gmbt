@@ -1,0 +1,122 @@
+///|
+/// Compile-time validated block window bit width (`12 <= Bits <= 22`, i.e.,
+/// 4 KiB to 4 MiB). Out-of-range values fail compilation with `CompileError`.
+pub type ValidBlockBits[const Bits : Int] = match Bits {
+  12 => 12
+  13 => 13
+  14 => 14
+  15 => 15
+  16 => 16
+  17 => 17
+  18 => 18
+  19 => 19
+  20 => 20
+  21 => 21
+  22 => 22
+  _ => CompileError["block window bits must be in 12..=22 (4 KiB..=4 MiB), got ", Bits]
+}
+
+///|
+/// Compile-time validated LZ4 frame block bit width (`16`, `18`, `20`, or `22`,
+/// corresponding to 64 KiB, 256 KiB, 1 MiB, and 4 MiB).
+pub type ValidLz4BlockBits[const Bits : Int] = match Bits {
+  16 => 16
+  18 => 18
+  20 => 20
+  22 => 22
+  _ => CompileError["LZ4 block bits must be 16 (64KB), 18 (256KB), 20 (1MB), or 22 (4MB), got ", Bits]
+}
+
+///|
+/// Compile-time validated compression level (`0 <= Level <= 19`).
+pub type ValidLevel[const Level : Int] = match Level {
+  0 => 0
+  1 => 1
+  2 => 2
+  3 => 3
+  4 => 4
+  5 => 5
+  6 => 6
+  7 => 7
+  8 => 8
+  9 => 9
+  10 => 10
+  11 => 11
+  12 => 12
+  13 => 13
+  14 => 14
+  15 => 15
+  16 => 16
+  17 => 17
+  18 => 18
+  19 => 19
+  _ => CompileError["compression level must be in 0..=19, got ", Level]
+}
+
+///|
+/// Validated block and level configuration materialized from compile-time
+/// `const` parameters.
+#derive(Eq, Debug)
+pub(all) struct BlockConfig {
+  block_bits : Int32
+  block_bytes : Int32
+  level : Int32
+}
+
+///|
+/// Constructs a compile-time validated `BlockConfig` for `BlockBits` in
+/// `[12, 22]` and `Level` in `[0, 19]`.
+#graft.monomorph
+pub fn[const BlockBits : Int, const Level : Int] block_config() -> BlockConfig {
+  let bits = @tuple.const_int[ValidBlockBits[BlockBits]]()
+  let level = @tuple.const_int[ValidLevel[Level]]()
+  { block_bits: bits, block_bytes: 1 << bits, level, }
+}
+
+///|
+/// Maps compile-time `BlockBits` (`16`, `18`, `20`, `22`) directly to its
+/// `@lz4.BlockMaxSize` variant with zero runtime branching.
+#graft.monomorph
+pub fn[const BlockBits : Int] lz4_block_max_size() -> @lz4.BlockMaxSize {
+  #inline match ValidLz4BlockBits[BlockBits] {
+    16 => .Max64KB
+    18 => .Max256KB
+    20 => .Max1MB
+    22 => .Max4MB
+    _ => @graft.compile_error!("invalid LZ4 block bit width")
+  }
+}
+
+///|
+/// Builds compile-time validated `Lz4Options` with static `BlockBits`
+/// (`16`/`18`/`20`/`22`) and `Level` (`0..=19`).
+#graft.monomorph
+pub fn[const BlockBits : Int, const Level : Int] lz4_options(
+  block_independent~ : Bool = true,
+  block_checksum~ : Bool = false,
+  content_checksum~ : Bool = true,
+  content_size~ : Bool = true,
+) -> Lz4Options {
+  let block_max_size = lz4_block_max_size[BlockBits]()
+  let level = @tuple.const_int[ValidLevel[Level]]()
+  {
+    frame: {
+      block_max_size,
+      block_independent,
+      block_checksum,
+      content_checksum,
+      content_size,
+    },
+    level,
+  }
+}
+
+///|
+/// Builds compile-time validated `ZstdOptions` for `Level` in `0..=19`.
+#graft.monomorph
+pub fn[const Level : Int] zstd_options(
+  content_checksum~ : Bool = true,
+) -> ZstdOptions {
+  let level = @tuple.const_int[ValidLevel[Level]]()
+  { level, content_checksum, }
+}

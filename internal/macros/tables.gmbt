@@ -1,0 +1,577 @@
+///|
+fn[T] fail_diag(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+) -> T raise @elab.ElabFail {
+  raise @elab.ElabFail::Failed(@elab.Diag::error(msg, span~))
+}
+
+///|
+fn doc_item(doc : String, item : @elab.Quote) -> @elab.Quote {
+  @elab.Quote::join([@elab.Quote::doc(doc), item], "")
+}
+
+///|
+fn body_syntax(raw : String, span : @elab.Span) -> @elab.Syntax {
+  @elab.Syntax::from_raw(
+    raw,
+    span=@elab.Span::new(span.origin, span.start, span.start + raw.length()),
+  )
+}
+
+///|
+fn parse_hex_u32(s : String) -> UInt32? {
+  let t = s.trim().to_owned()
+  let stripped = if t.has_prefix("0x") || t.has_prefix("0X") {
+    t.clamped_view(start=2, end=t.length()).to_owned()
+  } else {
+    t
+  }
+  let clean = if stripped.has_suffix("U") || stripped.has_suffix("u") {
+    stripped.clamped_view(start=0, end=stripped.length() - 1).to_owned()
+  } else {
+    stripped
+  }
+  if clean.is_empty() {
+    return None
+  }
+  let mut acc : UInt32 = 0U
+  for i in 0..<clean.length() {
+    let cu = clean.code_unit_at(i).to_int()
+    if cu == 95 {
+      continue
+    }
+    let d = if cu >= 48 && cu <= 57 {
+      cu - 48
+    } else if cu >= 65 && cu <= 70 {
+      cu - 55
+    } else if cu >= 97 && cu <= 102 { cu - 87 } else { return None }
+    acc = (acc << 4) | d.reinterpret_as_uint()
+  }
+  Some(acc)
+}
+
+///|
+fn quote_fixed_i32_table_fn(
+  fn_name : String,
+  vals : Array[Int32],
+) -> @elab.Quote {
+  let id = @elab.Ident::raw(fn_name)
+  @graft.quote! {
+    fn $id() -> FixedArray[Int32] {
+      [$*(vals, ", ")]
+    }
+  }
+}
+
+///|
+fn quote_readonly_i32_table_fn(
+  fn_name : String,
+  vals : Array[Int32],
+) -> @elab.Quote {
+  let id = @elab.Ident::raw(fn_name)
+  @graft.quote! {
+    fn $id() -> ReadOnlyArray[Int32] {
+      [$*(vals, ", ")]
+    }
+  }
+}
+
+///|
+fn compute_crc32_slice0(poly : UInt32) -> Array[UInt32] {
+  let t0 : Array[UInt32] = Array::make(256, 0U)
+  for n in 0..<256 {
+    let mut c = n.reinterpret_as_uint()
+    for _ in 0..<8 {
+      if (c & 1U) != 0U {
+        c = poly ^ (c >> 1)
+      } else {
+        c = c >> 1
+      }
+    }
+    t0[n] = c
+  }
+  t0
+}
+
+///|
+/// Computes compile-time CRC-32 primary lookup tables (`slice0`) from the
+/// reflected polynomial and generates slicing-by-8 builders with zero magic arrays.
+///
+/// Entry format: `const_name = 0xPOLY;`
+#graft.decl_elab("crc32_tables")
+pub fn macro_crc32_tables(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.crc32_tables! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@cgen.crc32_tables! requires at least one `name = 0xPOLY;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    let kv = entry.split_top_level("=")
+    if kv.length() != 2 {
+      fail_diag(
+        "@cgen.crc32_tables! missing '=' in '\{entry.raw}'",
+        span=entry.span,
+      )
+    }
+    let name = kv[0].raw.trim().to_owned()
+    let poly_s = kv[1].raw.trim().to_owned()
+    guard parse_hex_u32(poly_s) is Some(poly) else {
+      fail_diag(
+        "@cgen.crc32_tables! invalid hex polynomial '\{poly_s}'",
+        span=kv[1].span,
+      )
+    }
+    let t0 = compute_crc32_slice0(poly)
+    let name_id = @elab.Ident::raw(name)
+    let slice0_id = @elab.Ident::raw("\{name}_slice0")
+    items.push(
+      @graft.quote! {
+        let $slice0_id : ReadOnlyArray[UInt32] = [$*(t0, ", ")]
+      },
+    )
+    items.push(
+      @graft.quote! {
+        let $name_id : ReadOnlyArray[ReadOnlyArray[UInt32]] = expand_crc32_slices($slice0_id)
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="crc32_tables (\{entries.length()} polynomials)",
+  )
+}
+
+///|
+/// Generates a compile-time bit-reversal lookup function for `bits` in 4..=9
+/// with zero module-level heap globals (100% worker-thread safe).
+///
+/// Format: `fn_name, bits`
+#graft.decl_elab("bit_rev_table")
+pub fn macro_bit_rev_table(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.bit_rev_table! must be used in a `const` declaration")
+  }
+  let args = body_syntax(raw_body, span).split_top_level(",")
+  if args.length() != 2 {
+    fail_diag("@cgen.bit_rev_table! expects `fn_name, bits`", span~)
+  }
+  let fn_name = args[0].raw.trim().to_owned()
+  guard args[1].as_int_lit() is Some(bits64) &&
+    bits64 >= 4L &&
+    bits64 <= 9L else {
+    fail_diag("@cgen.bit_rev_table! bits must be in 4..=9", span=args[1].span)
+  }
+  let bits = bits64.to_int()
+  let size = 1 << bits
+  let vals : Array[Int32] = Array::make(size, 0)
+  for v in 0..<size {
+    let mut c = v
+    let mut r = 0
+    for _ in 0..<bits {
+      r = (r << 1) | (c & 1)
+      c = c >> 1
+    }
+    vals[v] = r
+  }
+  @elab.DeclOut::items(
+    quote_fixed_i32_table_fn(fn_name, vals),
+    detail="bit_rev_table \{fn_name} (\{size} entries)",
+  )
+}
+
+///|
+/// Generates RFC 1951 DEFLATE compile-time computed lookup tables (length/distance
+/// base & extra bit arrays, code-length order, and fixed Huffman length arrays)
+/// as worker-local builders with zero module-level heap globals.
+#graft.decl_elab("deflate_tables")
+pub fn macro_deflate_tables(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, ..) else {
+    fail_diag("@cgen.deflate_tables! must be used in a `const` declaration")
+  }
+  let mode = raw_body.trim().to_owned()
+  let code_order : Array[Int32] = [
+    16,
+    17,
+    18,
+    0,
+    8,
+    7,
+    9,
+    6,
+    10,
+    5,
+    11,
+    4,
+    12,
+    3,
+    13,
+    2,
+    14,
+    1,
+    15,
+  ]
+  let len_base : Array[Int32] = []
+  let len_extra : Array[Int32] = []
+  let mut cur_len = 3
+  for i in 0..<28 {
+    let eb = if i < 8 { 0 } else { (i - 4) / 4 }
+    len_base.push(cur_len)
+    len_extra.push(eb)
+    cur_len += 1 << eb
+  }
+  len_base.push(258)
+  len_extra.push(0)
+  let dist_base : Array[Int32] = []
+  let dist_extra : Array[Int32] = []
+  let mut cur_dist = 1
+  for i in 0..<30 {
+    let eb = if i < 4 { 0 } else { (i - 2) / 2 }
+    dist_base.push(cur_dist)
+    dist_extra.push(eb)
+    cur_dist += 1 << eb
+  }
+  let fixed_ll : Array[Int32] = Array::make(288, 0)
+  for i in 0..<=143 {
+    fixed_ll[i] = 8
+  }
+  for i in 144..<=255 {
+    fixed_ll[i] = 9
+  }
+  for i in 256..<=279 {
+    fixed_ll[i] = 7
+  }
+  for i in 280..<=287 {
+    fixed_ll[i] = 8
+  }
+  let items : Array[@elab.Quote] = [
+    quote_fixed_i32_table_fn("deflate_code_order", code_order),
+    quote_fixed_i32_table_fn("deflate_len_base", len_base),
+    quote_fixed_i32_table_fn("deflate_len_extra", len_extra),
+    quote_fixed_i32_table_fn("deflate_dist_base", dist_base),
+    quote_fixed_i32_table_fn("deflate_dist_extra", dist_extra),
+  ]
+  if mode != "lengths_only" {
+    items.push(
+      quote_fixed_i32_table_fn("deflate_fixed_litlen_lengths", fixed_ll),
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="deflate_tables (RFC 1951)",
+  )
+}
+
+///|
+/// Generates RFC 8878 Zstandard compile-time computed literal/match length
+/// baseline & extra-bit tables plus predefined FSE normalized count tables
+/// as worker-local builders (zero shared heap globals).
+#graft.decl_elab("zstd_tables")
+pub fn macro_zstd_tables(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(..) else {
+    fail_diag("@cgen.zstd_tables! must be used in a `const` declaration")
+  }
+  let ll_extra : Array[Int32] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+  ]
+  let ll_base : Array[Int32] = []
+  let mut ll_acc = 0
+  for eb in ll_extra {
+    ll_base.push(ll_acc)
+    ll_acc += 1 << eb
+  }
+  let ml_extra : Array[Int32] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    5,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+  ]
+  let ml_base : Array[Int32] = []
+  let mut ml_acc = 3
+  for eb in ml_extra {
+    ml_base.push(ml_acc)
+    ml_acc += 1 << eb
+  }
+  let ll_c : Array[Int32] = [
+    4,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    3,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    -1,
+    -1,
+    -1,
+    -1,
+  ]
+  let ml_c : Array[Int32] = [
+    1,
+    4,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+  ]
+  let of_c : Array[Int32] = [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    -1,
+    -1,
+    -1,
+    -1,
+    -1,
+  ]
+  let items : Array[@elab.Quote] = [
+    quote_fixed_i32_table_fn("zstd_ll_base_table", ll_base),
+    quote_fixed_i32_table_fn("zstd_ll_extra_table", ll_extra),
+    quote_fixed_i32_table_fn("zstd_ml_base_table", ml_base),
+    quote_fixed_i32_table_fn("zstd_ml_extra_table", ml_extra),
+    quote_readonly_i32_table_fn("zstd_predef_ll_counts", ll_c),
+    quote_readonly_i32_table_fn("zstd_predef_ml_counts", ml_c),
+    quote_readonly_i32_table_fn("zstd_predef_of_counts", of_c),
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="zstd_tables (RFC 8878)",
+  )
+}
+
+///|
+/// Generates the 24 compile-time UInt64 constants and indexed lookup function
+/// for the official XXH3 192-byte default secret (zero module-level heap globals).
+#graft.decl_elab("xxh3_secret")
+pub fn macro_xxh3_secret(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.xxh3_secret! must be used in a `const` declaration")
+  }
+  let words = body_syntax(raw_body, span).split_top_level(",")
+  if words.length() != 24 {
+    fail_diag(
+      "@cgen.xxh3_secret! requires exactly 24 UInt64 words (got \{words.length()})",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  let arms : Array[@elab.Quote] = []
+  for i in 0..<24 {
+    let idx_s = if i < 10 { "0\{i}" } else { "\{i}" }
+    let cname = @elab.Ident::raw("XXH3_SEC_\{idx_s}")
+    let w = words[i]
+    items.push(@graft.quote! { const $cname : UInt64 = $w })
+    arms.push(@graft.quote! { $i => $cname })
+  }
+  items.push(
+    @graft.quote! {
+      fn xxh3_secret_word(idx : Int32) -> UInt64 {
+        match idx {
+          $*(arms, "\n")
+          _ => 0UL
+        }
+      }
+    },
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="xxh3_secret (24 words)",
+  )
+}

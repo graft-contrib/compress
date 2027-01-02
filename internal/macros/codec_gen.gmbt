@@ -1,0 +1,900 @@
+///|
+fn camel_to_snake(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 65 && cu <= 90 {
+      if i > 0 {
+        sb.write_char('_')
+      }
+      sb.write_char((cu + 32).unsafe_to_char())
+    } else {
+      sb.write_char(cu.unsafe_to_char())
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn quote_param_name(raw_name : String) -> @elab.Quote {
+  if raw_name.has_suffix("~") {
+    let base = @elab.Ident::raw(
+      raw_name.clamped_view(start=0, end=raw_name.length() - 1).to_owned(),
+    )
+    @graft.quote! { $base~ }
+  } else {
+    let id = @elab.Ident::raw(raw_name)
+    @graft.quote! { $id }
+  }
+}
+
+///|
+fn quote_param_decl(raw_name : String, ty : @elab.Syntax) -> @elab.Quote {
+  if raw_name.has_suffix("~") {
+    let base = @elab.Ident::raw(
+      raw_name.clamped_view(start=0, end=raw_name.length() - 1).to_owned(),
+    )
+    @graft.quote! { $base~ : $ty }
+  } else {
+    let id = @elab.Ident::raw(raw_name)
+    @graft.quote! { $id : $ty }
+  }
+}
+
+///|
+/// Generates `pub fn <ErrorType>::<snake_case>(...) -> <ErrorType>` constructors
+/// from a `suberror` declaration or explicit variant specification.
+///
+/// Format: `ErrorName; Variant(arg: Type); UnitVariant; LabeledVariant(a~: T1, b~: T2);`
+#graft.decl_elab("error_ctors")
+pub fn macro_error_ctors(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.error_ctors! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.length() < 2 {
+    fail_diag("@cgen.error_ctors! requires `TypeName; VariantSpec; ...`", span~)
+  }
+  let ty = entries[0].raw.trim().to_owned()
+  let ty_id = @elab.Ident::raw(ty)
+  let items : Array[@elab.Quote] = []
+  for i in 1..<entries.length() {
+    let spec_stx = entries[i]
+    let spec = spec_stx.raw.trim().to_owned()
+    match spec.find("(") {
+      None => {
+        let fn_id = @elab.Ident::raw(camel_to_snake(spec))
+        let variant_id = @elab.Ident::raw(spec)
+        items.push(
+          @graft.quote! {
+            pub fn $ty_id::$fn_id() -> $ty_id {
+              $variant_id
+            }
+          },
+        )
+      }
+      Some(lp) => {
+        guard spec.has_suffix(")") else {
+          fail_diag(
+            "@cgen.error_ctors! missing ')' in '\{spec}'",
+            span=spec_stx.span,
+          )
+        }
+        let vname = spec.clamped_view(
+          start=0,
+          end=lp,
+        ).to_owned().trim().to_owned()
+        let fn_id = @elab.Ident::raw(camel_to_snake(vname))
+        let variant_id = @elab.Ident::raw(vname)
+        let inner = spec.clamped_view(
+          start=lp + 1,
+          end=spec.length() - 1,
+        ).to_owned()
+        let raw_params = body_syntax(inner, spec_stx.span).split_top_level(",")
+        let param_decls : Array[@elab.Quote] = []
+        let arg_names : Array[@elab.Quote] = []
+        for p in raw_params {
+          let parts = p.split_top_level(":")
+          if parts.length() != 2 {
+            fail_diag(
+              "@cgen.error_ctors! missing ':' in param '\{p.raw}'",
+              span=p.span,
+            )
+          }
+          let pname = parts[0].raw.trim().to_owned()
+          param_decls.push(quote_param_decl(pname, parts[1]))
+          arg_names.push(quote_param_name(pname))
+        }
+        items.push(
+          @graft.quote! {
+            pub fn $ty_id::$fn_id($*(param_decls, ", ")) -> $ty_id {
+              $variant_id($*(arg_names, ", "))
+            }
+          },
+        )
+      }
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="error_ctors \{ty} (\{entries.length() - 1} ctors)",
+  )
+}
+
+///|
+/// Generates little-endian byte readers and/or writers for specified buffer types.
+///
+/// Entry format:
+///   `read_u32: fn_name, BufType;`
+///   `read_u64: fn_name, BufType, u32_helper;`
+///   `read_u16: fn_name, BufType;`
+///   `read_u24: fn_name, BufType;`
+///   `push_u16: fn_name;`
+///   `push_u24: fn_name;`
+///   `push_u32: fn_name;`
+///   `push_u64: fn_name, u32_helper;`
+#graft.decl_elab("le_io")
+pub fn macro_le_io(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.le_io! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag("@cgen.le_io! requires at least one entry", span~)
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    let parts = entry.split_top_level(":")
+    if parts.length() != 2 {
+      fail_diag("@cgen.le_io! missing ':' in '\{entry.raw}'", span=entry.span)
+    }
+    let kind = parts[0].raw.trim().to_owned()
+    let arg_stxs = parts[1].split_top_level(",")
+    match kind {
+      "read_u16" => {
+        if arg_stxs.length() != 2 {
+          fail_diag(
+            "@cgen.le_io! read_u16 expects `fn_name, BufType`",
+            span=entry.span,
+          )
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        let buf_ty = arg_stxs[1]
+        items.push(
+          @graft.quote! {
+            fn $fn_id(data : $buf_ty, off : Int32) -> Int32 {
+              data[off].to_int() | (data[off + 1].to_int() << 8)
+            }
+          },
+        )
+      }
+      "read_u24" => {
+        if arg_stxs.length() != 2 {
+          fail_diag(
+            "@cgen.le_io! read_u24 expects `fn_name, BufType`",
+            span=entry.span,
+          )
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        let buf_ty = arg_stxs[1]
+        items.push(
+          @graft.quote! {
+            fn $fn_id(data : $buf_ty, off : Int32) -> Int32 {
+              data[off].to_int() |
+              (data[off + 1].to_int() << 8) |
+              (data[off + 2].to_int() << 16)
+            }
+          },
+        )
+      }
+      "read_u32" => {
+        if arg_stxs.length() != 2 {
+          fail_diag(
+            "@cgen.le_io! read_u32 expects `fn_name, BufType`",
+            span=entry.span,
+          )
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        let buf_ty = arg_stxs[1]
+        items.push(
+          @graft.quote! {
+            fn $fn_id(data : $buf_ty, off : Int32) -> UInt32 {
+              data[off].to_uint() |
+              (data[off + 1].to_uint() << 8) |
+              (data[off + 2].to_uint() << 16) |
+              (data[off + 3].to_uint() << 24)
+            }
+          },
+        )
+      }
+      "read_u64" => {
+        if arg_stxs.length() != 3 {
+          fail_diag(
+            "@cgen.le_io! read_u64 expects `fn_name, BufType, u32_fn`",
+            span=entry.span,
+          )
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        let buf_ty = arg_stxs[1]
+        let u32_fn = @elab.Ident::raw(arg_stxs[2].raw.trim().to_owned())
+        items.push(
+          @graft.quote! {
+            fn $fn_id(data : $buf_ty, off : Int32) -> UInt64 {
+              $u32_fn(data, off).to_uint64() |
+              ($u32_fn(data, off + 4).to_uint64() << 32)
+            }
+          },
+        )
+      }
+      "push_u16" => {
+        if arg_stxs.length() != 1 {
+          fail_diag("@cgen.le_io! push_u16 expects `fn_name`", span=entry.span)
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        items.push(
+          @graft.quote! {
+            fn $fn_id(out : Array[Byte], v : Int32) -> Unit {
+              out.push((v & 0xFF).to_byte())
+              out.push(((v >> 8) & 0xFF).to_byte())
+            }
+          },
+        )
+      }
+      "push_u24" => {
+        if arg_stxs.length() != 1 {
+          fail_diag("@cgen.le_io! push_u24 expects `fn_name`", span=entry.span)
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        items.push(
+          @graft.quote! {
+            fn $fn_id(out : Array[Byte], v : Int32) -> Unit {
+              out.push((v & 0xFF).to_byte())
+              out.push(((v >> 8) & 0xFF).to_byte())
+              out.push(((v >> 16) & 0xFF).to_byte())
+            }
+          },
+        )
+      }
+      "push_u32" => {
+        if arg_stxs.length() != 1 {
+          fail_diag("@cgen.le_io! push_u32 expects `fn_name`", span=entry.span)
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        items.push(
+          @graft.quote! {
+            fn $fn_id(out : Array[Byte], v : UInt32) -> Unit {
+              out.push((v & 0xFFU).reinterpret_as_int().to_byte())
+              out.push(((v >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+              out.push(((v >> 16) & 0xFFU).reinterpret_as_int().to_byte())
+              out.push(((v >> 24) & 0xFFU).reinterpret_as_int().to_byte())
+            }
+          },
+        )
+      }
+      "push_u64" => {
+        if arg_stxs.length() != 2 {
+          fail_diag(
+            "@cgen.le_io! push_u64 expects `fn_name, u32_fn`",
+            span=entry.span,
+          )
+        }
+        let fn_id = @elab.Ident::raw(arg_stxs[0].raw.trim().to_owned())
+        let u32_fn = @elab.Ident::raw(arg_stxs[1].raw.trim().to_owned())
+        items.push(
+          @graft.quote! {
+            fn $fn_id(out : Array[Byte], v : UInt64) -> Unit {
+              $u32_fn(out, (v & 0xFFFFFFFFUL).to_uint())
+              $u32_fn(out, (v >> 32).to_uint())
+            }
+          },
+        )
+      }
+      _ =>
+        fail_diag(
+          "@cgen.le_io! unknown operation '\{kind}'",
+          span=parts[0].span,
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="le_io (\{entries.length()} helpers)",
+  )
+}
+
+///|
+/// Generates DEFLATE-family `@core_flate` enum mappers and streaming `Encoder`
+/// / `Decoder` wrapper boilerplate shared by `flate`, `gzip`, and `zlib`.
+///
+/// Format: `kind` where `kind` is `flate`, `gzip`, or `zlib`.
+#graft.decl_elab("deflate_adapter")
+pub fn macro_deflate_adapter(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.deflate_adapter! must be used in a `const` declaration")
+  }
+  let kind = raw_body.trim().to_owned()
+  let c_strategy = @elab.Ident::pkg("graft-contrib/compress", "Strategy")
+  let c_action = @elab.Ident::pkg("graft-contrib/compress", "Action")
+  let c_status = @elab.Ident::pkg("graft-contrib/compress", "Status")
+  let c_step_result = @elab.Ident::pkg("graft-contrib/compress", "StepResult")
+  let c_err = @elab.Ident::pkg("graft-contrib/compress", "CompressError")
+  let flate_strategy = @elab.Ident::pkg(
+    "moonbitlang/core/compress/flate",
+    "Strategy",
+  )
+  let flate_action = @elab.Ident::pkg(
+    "moonbitlang/core/compress/flate",
+    "DeflateAction",
+  )
+  let flate_status = @elab.Ident::pkg(
+    "moonbitlang/core/compress/flate",
+    "Status",
+  )
+  let flate_step_result = @elab.Ident::pkg(
+    "moonbitlang/core/compress/flate",
+    "StepResult",
+  )
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      fn map_strategy(strategy : $c_strategy) -> $flate_strategy {
+        match strategy {
+          Standard(level~) => $flate_strategy::Standard(level~)
+          Split(level~) => $flate_strategy::Split(level~)
+          Optimal(iterations~) => $flate_strategy::Optimal(iterations~)
+        }
+      }
+    },
+    @graft.quote! {
+      fn map_action(action : $c_action) -> $flate_action {
+        match action {
+          Continue => $flate_action::Continue
+          SyncFlush => $flate_action::SyncFlush
+          Finish => $flate_action::Finish
+        }
+      }
+    },
+    @graft.quote! {
+      fn map_status(status : $flate_status) -> $c_status {
+        match status {
+          Done => $c_status::Done
+          NeedMoreInput => $c_status::NeedMoreInput
+          NeedMoreOutput => $c_status::NeedMoreOutput
+        }
+      }
+    },
+    @graft.quote! {
+      fn map_step_result(res : $flate_step_result) -> $c_step_result {
+        {
+          status: map_status(res.status),
+          consumed: res.consumed,
+          produced: res.produced,
+        }
+      }
+    },
+    @graft.quote! {
+      fn clamp_u64_to_i32(v : UInt64) -> Int32 {
+        if v > 0x7FFF_FFFFUL { 0x7FFF_FFFF } else { v.to_int() }
+      }
+    },
+  ]
+  match kind {
+    "flate" => {
+      let inner_enc = @elab.Ident::pkg(
+        "moonbitlang/core/compress/flate",
+        "IncrementalEncoder",
+      )
+      let inner_dec = @elab.Ident::pkg(
+        "moonbitlang/core/compress/flate",
+        "IncrementalDecoder",
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1951 DEFLATE encoder.",
+          @graft.quote! {
+            struct Encoder {
+              inner : $inner_enc
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::new(
+            level~ : Int32 = 6,
+            dictionary? : BytesView,
+            fast_store~ : Bool = false,
+          ) -> Encoder {
+            { inner: $inner_enc(level~, dictionary?, fast_store~), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::is_finished(self : Encoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::reset(self : Encoder, dictionary? : BytesView) -> Unit {
+            self.inner.reset(dictionary?)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::step(
+            self : Encoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+            action~ : $c_action = $c_action::Continue,
+          ) -> $c_step_result {
+            map_step_result(self.inner.step(input, output, action=map_action(action)))
+          }
+        },
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1951 DEFLATE decoder.",
+          @graft.quote! {
+            struct Decoder {
+              inner : $inner_dec
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::new(dictionary? : BytesView) -> Decoder {
+            { inner: $inner_dec(dictionary?), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::is_finished(self : Decoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::reset(self : Decoder, dictionary? : BytesView) -> Unit {
+            self.inner.reset(dictionary?)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::step(
+            self : Decoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+          ) -> $c_step_result raise $c_err {
+            let res : $flate_step_result = self.inner.step(input, output) catch {
+              err => raise map_inflate_error(err)
+            }
+            map_step_result(res)
+          }
+        },
+      )
+    }
+    "gzip" => {
+      let inner_enc = @elab.Ident::pkg(
+        "moonbitlang/core/compress/gzip",
+        "Encoder",
+      )
+      let inner_dec = @elab.Ident::pkg(
+        "moonbitlang/core/compress/gzip",
+        "Decoder",
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1952 gzip encoder.",
+          @graft.quote! {
+            struct Encoder {
+              inner : $inner_enc
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::new(level~ : Int32 = 6, fast_store~ : Bool = false) -> Encoder {
+            { inner: $inner_enc(level~, fast_store~), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::is_finished(self : Encoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::reset(self : Encoder) -> Unit {
+            self.inner.reset()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::step(
+            self : Encoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+            action~ : $c_action = $c_action::Continue,
+          ) -> $c_step_result {
+            map_step_result(self.inner.step(input, output, action=map_action(action)))
+          }
+        },
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1952 gzip decoder.",
+          @graft.quote! {
+            struct Decoder {
+              inner : $inner_dec
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::new() -> Decoder {
+            { inner: $inner_dec(), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::is_finished(self : Decoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::reset(self : Decoder) -> Unit {
+            self.inner.reset()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::check_end(
+            self : Decoder,
+          ) -> $c_status raise $c_err {
+            let st : $flate_status = self.inner.check_end() catch { err => raise map_gzip_error(err) }
+            map_status(st)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::step(
+            self : Decoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+          ) -> $c_step_result raise $c_err {
+            let res : $flate_step_result = self.inner.step(input, output) catch {
+              err => raise map_gzip_error(err)
+            }
+            map_step_result(res)
+          }
+        },
+      )
+    }
+    "zlib" => {
+      let inner_enc = @elab.Ident::pkg(
+        "moonbitlang/core/compress/zlib",
+        "Encoder",
+      )
+      let inner_dec = @elab.Ident::pkg(
+        "moonbitlang/core/compress/zlib",
+        "Decoder",
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1950 zlib encoder.",
+          @graft.quote! {
+            struct Encoder {
+              inner : $inner_enc
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::new(
+            level~ : Int32 = 6,
+            dictionary? : BytesView,
+            fast_store~ : Bool = false,
+          ) -> Encoder {
+            { inner: $inner_enc(level~, dictionary?, fast_store~), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::is_finished(self : Encoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::reset(self : Encoder, dictionary? : BytesView) -> Unit {
+            self.inner.reset(dictionary?)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Encoder::step(
+            self : Encoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+            action~ : $c_action = $c_action::Continue,
+          ) -> $c_step_result {
+            map_step_result(self.inner.step(input, output, action=map_action(action)))
+          }
+        },
+      )
+      items.push(
+        doc_item(
+          "Streaming RFC 1950 zlib decoder.",
+          @graft.quote! {
+            struct Decoder {
+              inner : $inner_dec
+            }
+          },
+        ),
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::new(dictionary? : BytesView) -> Decoder {
+            { inner: $inner_dec(dictionary?), }
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::is_finished(self : Decoder) -> Bool {
+            self.inner.is_finished()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::unused_input(self : Decoder) -> Bytes {
+            self.inner.unused_input()
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::check_end(
+            self : Decoder,
+          ) -> $c_status raise $c_err {
+            let st : $flate_status = self.inner.check_end() catch { err => raise map_zlib_error(err) }
+            map_status(st)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          pub fn Decoder::step(
+            self : Decoder,
+            input : BytesView,
+            output : MutArrayView[Byte],
+          ) -> $c_step_result raise $c_err {
+            let res : $flate_step_result = self.inner.step(input, output) catch {
+              err => raise map_zlib_error(err)
+            }
+            map_step_result(res)
+          }
+        },
+      )
+    }
+    _ =>
+      fail_diag(
+        "@cgen.deflate_adapter! expected `flate`, `gzip`, or `zlib` (got '\{kind}')",
+        span~,
+      )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="deflate_adapter (\{kind})",
+  )
+}
+
+///|
+/// Generates native C FFI bindings and `BytesView`/`FixedArray[Byte]` dispatch
+/// wrappers for hardware-accelerated CRC-32 IEEE/Castagnoli and XXH3.
+#graft.decl_elab("checksum_ffi")
+pub fn macro_checksum_ffi(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@cgen.checksum_ffi! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    let parts = entry.split_top_level(":")
+    if parts.length() != 2 {
+      fail_diag(
+        "@cgen.checksum_ffi! missing ':' in '\{entry.raw}'",
+        span=entry.span,
+      )
+    }
+    let kind = parts[0].raw.trim().to_owned()
+    let args = parts[1].split_top_level(",").map(
+      fn(s) { s.raw.trim().to_owned() },
+    )
+    match kind {
+      "crc" => {
+        if args.length() != 2 {
+          fail_diag(
+            "@cgen.checksum_ffi! crc expects `hw_prefix, c_sym`",
+            span=entry.span,
+          )
+        }
+        let hw = args[0]
+        let csym = args[1]
+        let csym_fixed = "\{csym}_fixed"
+        let csym_id = @elab.Ident::raw(csym)
+        let csym_lit = @elab.Lit::str(csym)
+        let csym_fixed_id = @elab.Ident::raw(csym_fixed)
+        let csym_fixed_lit = @elab.Lit::str(csym_fixed)
+        let update_view_id = @elab.Ident::raw("\{hw}_update_view")
+        let update_fixed_id = @elab.Ident::raw("\{hw}_update_fixed")
+        items.push(
+          @graft.quote! {
+            #borrow(data)
+            extern "c" fn $csym_id(
+              crc : UInt32,
+              data : Bytes,
+              off : Int32,
+              len : Int32,
+            ) -> UInt32 = $csym_lit
+          },
+        )
+        items.push(
+          @graft.quote! {
+            #borrow(data)
+            extern "c" fn $csym_fixed_id(
+              crc : UInt32,
+              data : FixedArray[Byte],
+              off : Int32,
+              len : Int32,
+            ) -> UInt32 = $csym_fixed_lit
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn $update_view_id(crc_init : UInt32, data : BytesView) -> UInt32 {
+              $csym_id(crc_init, data.data(), data.start_offset(), data.length())
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn $update_fixed_id(
+              crc_init : UInt32,
+              data : FixedArray[Byte],
+              start : Int32,
+              len : Int32,
+            ) -> UInt32 {
+              $csym_fixed_id(crc_init, data, start, len)
+            }
+          },
+        )
+      }
+      "xxh3" => {
+        items.push(
+          @graft.quote! {
+            #borrow(acc, data, secret)
+            extern "c" fn mbt_compress_xxh3_accumulate_512_bytes(
+              acc : FixedArray[UInt64],
+              data : Bytes,
+              d_off : Int32,
+              secret : FixedArray[Byte],
+              s_off : Int32,
+            ) -> Unit = "mbt_compress_xxh3_accumulate_512"
+          },
+        )
+        items.push(
+          @graft.quote! {
+            #borrow(acc, data, secret)
+            extern "c" fn mbt_compress_xxh3_accumulate_512_fixed(
+              acc : FixedArray[UInt64],
+              data : FixedArray[Byte],
+              d_off : Int32,
+              secret : FixedArray[Byte],
+              s_off : Int32,
+            ) -> Unit = "mbt_compress_xxh3_accumulate_512_fixed"
+          },
+        )
+        items.push(
+          @graft.quote! {
+            #borrow(data, secret)
+            extern "c" fn mbt_compress_xxh3_hash_long_bytes(
+              data : Bytes,
+              off : Int32,
+              len : Int32,
+              secret : FixedArray[Byte],
+            ) -> UInt64 = "mbt_compress_xxh3_hash_long"
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn hw_xxh3_accumulate_512_view(
+              acc : FixedArray[UInt64],
+              data : BytesView,
+              d_off : Int32,
+              secret : FixedArray[Byte],
+              s_off : Int32,
+            ) -> Unit {
+              mbt_compress_xxh3_accumulate_512_bytes(
+                acc,
+                data.data(),
+                data.start_offset() + d_off,
+                secret,
+                s_off,
+              )
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn hw_xxh3_accumulate_512_fixed(
+              acc : FixedArray[UInt64],
+              data : FixedArray[Byte],
+              d_off : Int32,
+              secret : FixedArray[Byte],
+              s_off : Int32,
+            ) -> Unit {
+              mbt_compress_xxh3_accumulate_512_fixed(acc, data, d_off, secret, s_off)
+            }
+          },
+        )
+        items.push(
+          @graft.quote! {
+            fn hw_xxh3_hash_long(data : BytesView, secret : FixedArray[Byte]) -> UInt64 {
+              mbt_compress_xxh3_hash_long_bytes(
+                data.data(),
+                data.start_offset(),
+                data.length(),
+                secret,
+              )
+            }
+          },
+        )
+      }
+      _ =>
+        fail_diag(
+          "@cgen.checksum_ffi! unknown kind '\{kind}'",
+          span=parts[0].span,
+        )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="checksum_ffi (\{entries.length()} groups)",
+  )
+}

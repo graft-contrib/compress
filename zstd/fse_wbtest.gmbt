@@ -1,0 +1,35 @@
+///|
+test "write_fse_n_count roundtrips with read_fse_n_count" {
+  let ll_ro = zstd_predef_ll_counts()
+  let ml_ro = zstd_predef_ml_counts()
+  let of_ro = zstd_predef_of_counts()
+  let ll_c : Array[Int32] = Array::makei(ll_ro.length(), fn(i) { ll_ro[i] })
+  let ml_c : Array[Int32] = Array::makei(ml_ro.length(), fn(i) { ml_ro[i] })
+  let of_c : Array[Int32] = Array::makei(of_ro.length(), fn(i) { of_ro[i] })
+  let cases : Array[#(counts : Array[Int32], max_sym : Int32, log : Int32)] = [
+    #(counts = ll_c, max_sym = 35, log = 6),
+    #(counts = ml_c, max_sym = 52, log = 6),
+    #(counts = of_c, max_sym = 28, log = 5),
+    #(
+      counts = [10, 0, 0, 0, 0, 5, 0, -1, 18, 0, 0, 0, 30],
+      max_sym = 12,
+      log = 6,
+    ),
+    #(counts = [1, -1, 0, 0, 0, 0, 0, 0, 30], max_sym = 8, log = 5),
+  ]
+  for entry in cases {
+    let #(counts~, max_sym~, log~) = entry
+    let out : Array[Byte] = []
+    write_fse_n_count(out, counts, max_sym, log)
+    let #(
+      counts = decoded,
+      accuracy_log = dec_log,
+      consumed~,
+    ) = read_fse_n_count(Bytes::from_array(out)[:], max_sym, log)
+    assert_eq(dec_log, log)
+    assert_eq(consumed, out.length())
+    for s in 0..<(max_sym + 1) {
+      assert_eq(decoded[s], counts[s])
+    }
+  }
+}

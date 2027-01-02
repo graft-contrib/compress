@@ -1,0 +1,61 @@
+///|
+let bench_buf_64k : Bytes = {
+  let out : Array[Byte] = Array::make(65536, b'\x00')
+  let mut byte_gen = 0x9E3779B1UL
+  for i in 0..<65536 {
+    out[i] = (byte_gen >> 56).to_byte()
+    byte_gen = byte_gen * 0x9E3779B185EBCA8DUL
+  }
+  Bytes::from_array(out)
+}
+
+///|
+let bench_arr_64k : Array[Byte] = Array::from_iter(bench_buf_64k.iter())
+
+///|
+fn run_bench_sample(name : String, f : () -> Unit) using (
+  b : @bench.Bench,
+) -> Unit {
+  b.bench(name~, count=1U, f)
+}
+
+///|
+test "crc32_64kib" {
+  given b : @bench.Bench = @bench.Bench()
+  let view = bench_buf_64k[:]
+  run_bench_sample("crc32_64kib", fn() { b.keep(@checksum.crc32(view)) })
+}
+
+///|
+test "crc32c_64kib" {
+  given b : @bench.Bench = @bench.Bench()
+  let view = bench_buf_64k[:]
+  run_bench_sample("crc32c_64kib", fn() { b.keep(@checksum.crc32c(view)) })
+}
+
+///|
+test "crc32_array_64kib" {
+  given b : @bench.Bench = @bench.Bench()
+  run_bench_sample(
+    "crc32_array_64kib",
+    fn() {
+      let h = @checksum.Crc32::new()
+      h.update_array(bench_arr_64k, 0, bench_arr_64k.length())
+      b.keep(h.value())
+    },
+  )
+}
+
+///|
+test "xxh3_64_64kib" {
+  given b : @bench.Bench = @bench.Bench()
+  let view = bench_buf_64k[:]
+  run_bench_sample("xxh3_64_64kib", fn() { b.keep(@checksum.xxh3_64(view)) })
+}
+
+///|
+test "adler32_64kib" {
+  given b : @bench.Bench = @bench.Bench()
+  let view = bench_buf_64k[:]
+  run_bench_sample("adler32_64kib", fn() { b.keep(@checksum.adler32(view)) })
+}

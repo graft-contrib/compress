@@ -1,0 +1,120 @@
+///|
+const ZlibAdapter = @cgen.deflate_adapter! { zlib }
+
+///|
+fn map_zlib_error(err : @core_zlib.ZlibError) -> @compress.CompressError {
+  let @core_zlib.ZlibError(kind, msg) = err
+  match kind {
+    Truncated => @compress.CompressError::truncated(msg)
+    InvalidHeader => @compress.CompressError::invalid_header(msg)
+    DictionaryRequired => @compress.CompressError::dictionary_required()
+    DictionaryMismatch => @compress.CompressError::dictionary_mismatch()
+    InvalidDeflate => @compress.CompressError::invalid_stream(msg)
+    ChecksumMismatch => @compress.CompressError::checksum_mismatch(msg)
+    TrailingData => @compress.CompressError::trailing_data()
+    OutputLimitExceeded(limit~, observed~) =>
+      @compress.CompressError::output_limit_exceeded(
+        limit=clamp_u64_to_i32(limit),
+        observed=clamp_u64_to_i32(observed),
+      )
+    InvalidArgument => @compress.CompressError::invalid_argument(msg)
+    _ => @compress.CompressError::invalid_stream(msg)
+  }
+}
+
+///|
+fn parse_zlib_header(data : BytesView) -> #(
+  window_bits : Int32,
+  fdict : Bool,
+) raise @compress.CompressError {
+  if data.length() < 6 {
+    raise @compress.CompressError::truncated("truncated zlib stream")
+  }
+  let cmf = data[0].to_int()
+  let flg = data[1].to_int()
+  if (cmf & 0x0F) != 8 {
+    raise @compress.CompressError::invalid_header(
+      "unsupported zlib compression method",
+    )
+  }
+  let cinfo = (cmf >> 4) & 0x0F
+  if cinfo > 7 {
+    raise @compress.CompressError::invalid_header("invalid zlib window size")
+  }
+  if ((cmf << 8) | flg) % 31 != 0 {
+    raise @compress.CompressError::invalid_header(
+      "invalid zlib header check bits",
+    )
+  }
+  #(window_bits = cinfo + 8, fdict = (flg & 0x20) != 0)
+}
+
+///|
+/// Compresses `data` into an RFC 1950 zlib stream.
+pub fn compress(
+  data : BytesView,
+  strategy~ : @compress.Strategy = .Standard(level=6),
+  dictionary? : BytesView,
+  fast_store~ : Bool = false,
+) -> Bytes {
+  @core_zlib.compress(
+    data,
+    strategy=map_strategy(strategy),
+    dictionary?,
+    fast_store~,
+  )
+}
+
+///|
+/// Decompresses an RFC 1950 zlib stream.
+pub fn decompress(
+  data : BytesView,
+  dictionary? : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  @core_zlib.decompress(data, dictionary?, max_output_bytes~) catch {
+    err => raise map_zlib_error(err)
+  }
+}
+
+///|
+/// Decompresses an RFC 1950 zlib stream using only worker-local inflate tables
+/// and zero module-level `let` heap globals. Safe to call concurrently inside
+/// `braid` worker threads alongside `core/compress` on other threads.
+pub fn decompress_local(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  if max_output_bytes < 0 {
+    raise @compress.CompressError::invalid_argument(
+      "max_output_bytes must be non-negative",
+    )
+  }
+  let #(window_bits~, fdict~) = parse_zlib_header(data)
+  ignore(window_bits)
+  if fdict {
+    raise @compress.CompressError::dictionary_required()
+  }
+  let (out, consumed) = @flate.decompress_local_with_consumed(
+    data[2:],
+    max_output_bytes~,
+  )
+  let trailer_off = 2 + consumed
+  if trailer_off > data.length() - 4 {
+    raise @compress.CompressError::truncated("truncated zlib Adler-32 trailer")
+  }
+  if trailer_off + 4 != data.length() {
+    raise @compress.CompressError::trailing_data()
+  }
+  let expected_adler : UInt32 = (data[trailer_off].to_uint() << 24) |
+    (data[trailer_off + 1].to_uint() << 16) |
+    (data[trailer_off + 2].to_uint() << 8) |
+    data[trailer_off + 3].to_uint()
+  let actual_adler = @checksum.adler32(out[:])
+  if actual_adler != expected_adler {
+    raise @compress.CompressError::checksum_mismatch(
+      "zlib Adler-32 mismatch: expected \{expected_adler}, got \{actual_adler}",
+    )
+  }
+  out
+}

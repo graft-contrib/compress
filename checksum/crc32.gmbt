@@ -1,0 +1,338 @@
+///|
+const CRC32_IEEE_POLY : UInt32 = 0xEDB88320U
+
+///|
+const CRC32C_CASTAGNOLI_POLY : UInt32 = 0x82F63B78U
+
+///|
+const CRC32_INIT : UInt32 = 0xFFFFFFFFU
+
+///|
+const CRC32_TABLE_SLICES : Int32 = 8
+
+///|
+const CRC32_TABLE_LEN : Int32 = 256
+
+///|
+const GF2_DIM : Int32 = 32
+
+///|
+priv trait ChecksumBytes {
+  byte_u32(Self, Int32) -> UInt32
+}
+
+///|
+impl ChecksumBytes for Array[Byte] with byte_u32(self, idx) {
+  self[idx].to_uint()
+}
+
+///|
+impl ChecksumBytes for BytesView with byte_u32(self, idx) {
+  self[idx].to_uint()
+}
+
+///|
+priv struct Crc32Tables {
+  slices : ReadOnlyArray[ReadOnlyArray[UInt32]]
+}
+
+///|
+fn expand_crc32_slices(
+  t0 : ReadOnlyArray[UInt32],
+) -> ReadOnlyArray[ReadOnlyArray[UInt32]] {
+  let tables : Array[ReadOnlyArray[UInt32]] = [t0]
+  for slice in 1..<CRC32_TABLE_SLICES {
+    let prev = tables[slice - 1]
+    let cur : Array[UInt32] = Array::make(CRC32_TABLE_LEN, 0U)
+    for n in 0..<CRC32_TABLE_LEN {
+      let c = prev[n]
+      cur[n] = t0[(c & 0xFFU).reinterpret_as_int()] ^ (c >> 8)
+    }
+    tables.push(ReadOnlyArray::from_array(cur))
+  }
+  ReadOnlyArray::from_array(tables)
+}
+
+///|
+const Crc32Precomputed = @cgen.crc32_tables! {
+  crc32_ieee_tables = 0xEDB88320;
+  crc32c_tables = 0x82F63B78;
+}
+
+///|
+fn gf2_matrix_times(mat : FixedArray[UInt32], vec : UInt32) -> UInt32 {
+  let mut sum = 0U
+  let mut v = vec
+  let mut i = 0
+  while v != 0U {
+    if (v & 1U) != 0U {
+      sum = sum ^ mat[i]
+    }
+    v = v >> 1
+    i += 1
+  }
+  sum
+}
+
+///|
+fn gf2_matrix_square(
+  square : FixedArray[UInt32],
+  mat : FixedArray[UInt32],
+) -> Unit {
+  for n in 0..<GF2_DIM {
+    square[n] = gf2_matrix_times(mat, mat[n])
+  }
+}
+
+///|
+fn crc32_combine_poly(
+  poly : UInt32,
+  crc1 : UInt32,
+  crc2 : UInt32,
+  len2 : Int64,
+) -> UInt32 {
+  if len2 <= 0L {
+    return crc1
+  }
+  let odd = FixedArray::make(GF2_DIM, 0U)
+  let even = FixedArray::make(GF2_DIM, 0U)
+  odd[0] = poly
+  let mut row = 1U
+  for n in 1..<GF2_DIM {
+    odd[n] = row
+    row = row << 1
+  }
+  gf2_matrix_square(even, odd)
+  gf2_matrix_square(odd, even)
+  let mut c1 = crc1
+  let mut rem = len2
+  while true {
+    gf2_matrix_square(even, odd)
+    if (rem & 1L) != 0L {
+      c1 = gf2_matrix_times(even, c1)
+    }
+    rem = rem >> 1
+    if rem == 0L {
+      break
+    }
+    gf2_matrix_square(odd, even)
+    if (rem & 1L) != 0L {
+      c1 = gf2_matrix_times(odd, c1)
+    }
+    rem = rem >> 1
+    if rem == 0L {
+      break
+    }
+  }
+  c1 ^ crc2
+}
+
+///|
+#graft.monomorph
+fn[B : ChecksumBytes] crc32_update_slice8(
+  crc_init : UInt32,
+  data : B,
+  start : Int32,
+  len : Int32,
+) using (ctx : Crc32Tables) -> UInt32 {
+  if len <= 0 {
+    return crc_init
+  }
+  let tables = ctx.slices
+  let t0 = tables[0]
+  let t1 = tables[1]
+  let t2 = tables[2]
+  let t3 = tables[3]
+  let t4 = tables[4]
+  let t5 = tables[5]
+  let t6 = tables[6]
+  let t7 = tables[7]
+  let mut c = crc_init
+  let end = start + len
+  let mut i = start
+  while i + 8 <= end {
+    let b0 = ChecksumBytes::byte_u32(data, i)
+    let b1 = ChecksumBytes::byte_u32(data, i + 1)
+    let b2 = ChecksumBytes::byte_u32(data, i + 2)
+    let b3 = ChecksumBytes::byte_u32(data, i + 3)
+    let lo : UInt32 = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ c
+    let b4 = ChecksumBytes::byte_u32(data, i + 4)
+    let b5 = ChecksumBytes::byte_u32(data, i + 5)
+    let b6 = ChecksumBytes::byte_u32(data, i + 6)
+    let b7 = ChecksumBytes::byte_u32(data, i + 7)
+    c = t7[(lo & 0xFFU).reinterpret_as_int()] ^
+      t6[((lo >> 8) & 0xFFU).reinterpret_as_int()] ^
+      t5[((lo >> 16) & 0xFFU).reinterpret_as_int()] ^
+      t4[((lo >> 24) & 0xFFU).reinterpret_as_int()] ^
+      t3[b4.reinterpret_as_int()] ^
+      t2[b5.reinterpret_as_int()] ^
+      t1[b6.reinterpret_as_int()] ^
+      t0[b7.reinterpret_as_int()]
+    i += 8
+  }
+  while i < end {
+    c = t0[((c ^ ChecksumBytes::byte_u32(data, i)) &
+      0xFFU).reinterpret_as_int()] ^
+      (c >> 8)
+    i += 1
+  }
+  c
+}
+
+///|
+/// Computes the CRC-32 IEEE (`0xEDB88320`) checksum of `data` (ARM64 `crc32x`
+/// hardware acceleration on native, slicing-by-8 fallback on other targets).
+pub fn crc32(data : BytesView) -> UInt32 {
+  hw_crc32_update_view(CRC32_INIT, data) ^ CRC32_INIT
+}
+
+///|
+/// Thread-safe CRC-32 IEEE (zero shared MoonBit heap globals, safe to call
+/// concurrently from `braid` worker threads under non-atomic RC).
+pub fn crc32_local(data : BytesView) -> UInt32 {
+  hw_crc32_update_view(CRC32_INIT, data) ^ CRC32_INIT
+}
+
+///|
+/// Combines two CRC-32 IEEE checksums where `len2` is the byte length of the second buffer.
+pub fn crc32_combine(crc1 : UInt32, crc2 : UInt32, len2 : Int64) -> UInt32 {
+  crc32_combine_poly(CRC32_IEEE_POLY, crc1, crc2, len2)
+}
+
+///|
+/// Streaming CRC-32 IEEE hasher.
+#derive(Eq, Debug)
+struct Crc32 {
+  mut state : UInt32
+}
+
+///|
+pub fn Crc32::new() -> Crc32 {
+  { state: CRC32_INIT, }
+}
+
+///|
+pub fn Crc32::update(self : Crc32, data : BytesView) -> Unit {
+  self.state = hw_crc32_update_view(self.state, data)
+}
+
+///|
+pub fn Crc32::update_fixed(
+  self : Crc32,
+  data : FixedArray[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  guard start >= 0 &&
+    len >= 0 &&
+    len <= data.length() &&
+    start <= data.length() - len else {
+    abort(
+      "crc32: slice out of bounds (start=\{start}, len=\{len}, length=\{data.length()})",
+    )
+  }
+  if len == 0 {
+    return
+  }
+  self.state = hw_crc32_update_fixed(self.state, data, start, len)
+}
+
+///|
+pub fn Crc32::update_array(
+  self : Crc32,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  given _ctx : Crc32Tables = { slices: crc32_ieee_tables, }
+  self.state = crc32_update_slice8(self.state, data, start, len)
+}
+
+///|
+pub fn Crc32::value(self : Crc32) -> UInt32 {
+  self.state ^ CRC32_INIT
+}
+
+///|
+pub fn Crc32::reset(self : Crc32) -> Unit {
+  self.state = CRC32_INIT
+}
+
+///|
+/// Computes the CRC-32C Castagnoli (`0x82F63B78`) checksum of `data` (ARM64
+/// `crc32cx` / x86_64 SSE4.2 hardware acceleration on native, slicing-by-8 fallback).
+pub fn crc32c(data : BytesView) -> UInt32 {
+  hw_crc32c_update_view(CRC32_INIT, data) ^ CRC32_INIT
+}
+
+///|
+/// Thread-safe CRC-32C Castagnoli (zero shared MoonBit heap globals, safe to
+/// call concurrently from `braid` worker threads under non-atomic RC).
+pub fn crc32c_local(data : BytesView) -> UInt32 {
+  hw_crc32c_update_view(CRC32_INIT, data) ^ CRC32_INIT
+}
+
+///|
+/// Combines two CRC-32C Castagnoli checksums where `len2` is the byte length of the second buffer.
+pub fn crc32c_combine(crc1 : UInt32, crc2 : UInt32, len2 : Int64) -> UInt32 {
+  crc32_combine_poly(CRC32C_CASTAGNOLI_POLY, crc1, crc2, len2)
+}
+
+///|
+/// Streaming CRC-32C Castagnoli hasher.
+#derive(Eq, Debug)
+struct Crc32c {
+  mut state : UInt32
+}
+
+///|
+pub fn Crc32c::new() -> Crc32c {
+  { state: CRC32_INIT, }
+}
+
+///|
+pub fn Crc32c::update(self : Crc32c, data : BytesView) -> Unit {
+  self.state = hw_crc32c_update_view(self.state, data)
+}
+
+///|
+pub fn Crc32c::update_fixed(
+  self : Crc32c,
+  data : FixedArray[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  guard start >= 0 &&
+    len >= 0 &&
+    len <= data.length() &&
+    start <= data.length() - len else {
+    abort(
+      "crc32c: slice out of bounds (start=\{start}, len=\{len}, length=\{data.length()})",
+    )
+  }
+  if len == 0 {
+    return
+  }
+  self.state = hw_crc32c_update_fixed(self.state, data, start, len)
+}
+
+///|
+pub fn Crc32c::update_array(
+  self : Crc32c,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  given _ctx : Crc32Tables = { slices: crc32c_tables, }
+  self.state = crc32_update_slice8(self.state, data, start, len)
+}
+
+///|
+pub fn Crc32c::value(self : Crc32c) -> UInt32 {
+  self.state ^ CRC32_INIT
+}
+
+///|
+pub fn Crc32c::reset(self : Crc32c) -> Unit {
+  self.state = CRC32_INIT
+}

@@ -1,0 +1,15 @@
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/checksum",
+  "graft-contrib/compress/flate",
+  "moonbitlang/core/compress/flate" @core_flate,
+  "moonbitlang/core/compress/zlib" @core_zlib,
+}
+
+pkgtype(kind: "library")
+
+warnings = "-alert_experimental"
+
+options(
+  "allow-experimental-packages": true,
+)

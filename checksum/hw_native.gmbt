@@ -1,0 +1,6 @@
+///|
+const ChecksumNativeFfi = @cgen.checksum_ffi! {
+  crc: hw_crc32, mbt_compress_crc32_ieee;
+  crc: hw_crc32c, mbt_compress_crc32_castagnoli;
+  xxh3: default;
+}

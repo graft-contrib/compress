@@ -1,0 +1,6 @@
+// Public API exposes Graft-only features (associated types on Codec, using/given OutputBudget, type-level Nat configs, NamedTuple/Tuple structural framing).
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+}

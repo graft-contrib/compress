@@ -1,0 +1,121 @@
+///|
+/// Default upper bound on decompressed output size (64 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES : Int32 = 67108864
+
+///|
+/// Error raised when compressing or decompressing fails validation or limits.
+#derive(Eq, Debug)
+pub suberror CompressError {
+  Truncated(String)
+  InvalidHeader(String)
+  InvalidStream(String)
+  ChecksumMismatch(String)
+  LengthMismatch(String)
+  DictionaryRequired
+  DictionaryMismatch
+  TrailingData
+  OutputLimitExceeded(limit~ : Int32, observed~ : Int32)
+  Unsupported(String)
+  InvalidArgument(String)
+}
+
+///|
+const CompressErrorCtors = @cgen.error_ctors! {
+  CompressError;
+  Truncated(msg: String);
+  InvalidHeader(msg: String);
+  InvalidStream(msg: String);
+  ChecksumMismatch(msg: String);
+  LengthMismatch(msg: String);
+  DictionaryRequired;
+  DictionaryMismatch;
+  TrailingData;
+  OutputLimitExceeded(limit~: Int32, observed~: Int32);
+  Unsupported(msg: String);
+  InvalidArgument(msg: String);
+}
+
+///|
+pub fn CompressError::to_string(self : CompressError) -> String {
+  match self {
+    Truncated(msg) => "truncated input: \{msg}"
+    InvalidHeader(msg) => "invalid header: \{msg}"
+    InvalidStream(msg) => "invalid stream: \{msg}"
+    ChecksumMismatch(msg) => "checksum mismatch: \{msg}"
+    LengthMismatch(msg) => "length mismatch: \{msg}"
+    DictionaryRequired => "preset dictionary required"
+    DictionaryMismatch => "preset dictionary mismatch"
+    TrailingData => "unexpected trailing data"
+    OutputLimitExceeded(limit~, observed~) =>
+      "output limit exceeded: limit \{limit}, observed \{observed}"
+    Unsupported(msg) => "unsupported: \{msg}"
+    InvalidArgument(msg) => "invalid argument: \{msg}"
+  }
+}
+
+///|
+pub impl Show for CompressError with fn output(self, logger) {
+  logger.write_string(self.to_string())
+}
+
+///|
+/// Compression effort/algorithm strategy for DEFLATE-family codecs.
+#derive(Eq, Debug)
+pub(all) enum Strategy {
+  Standard(level~ : Int32)
+  Split(level~ : Int32)
+  Optimal(iterations~ : Int32)
+}
+
+///|
+/// Default balanced compression strategy (`Standard(level=6)`).
+pub fn Strategy::default() -> Strategy {
+  .Standard(level=6)
+}
+
+///|
+/// Fast compression strategy (`Standard(level=1)`).
+pub fn Strategy::fast() -> Strategy {
+  .Standard(level=1)
+}
+
+///|
+/// High-ratio optimal compression strategy (`Optimal(iterations=15)`).
+pub fn Strategy::best() -> Strategy {
+  .Optimal(iterations=15)
+}
+
+///|
+/// Flush/termination directive for incremental encoders.
+#derive(Eq, Debug)
+pub(all) enum Action {
+  Continue
+  SyncFlush
+  Finish
+}
+
+///|
+/// Progress status returned by incremental encoders and decoders.
+#derive(Eq, Debug)
+pub(all) enum Status {
+  Done
+  NeedMoreInput
+  NeedMoreOutput
+}
+
+///|
+/// Result of a single incremental encoder/decoder step.
+#derive(Eq, Debug)
+pub(all) struct StepResult {
+  status : Status
+  consumed : Int32
+  produced : Int32
+}
+
+///|
+/// Output buffer and number of input bytes consumed by prefix decompression.
+#derive(Eq, Debug)
+pub(all) struct Decompressed {
+  data : Bytes
+  consumed : Int32
+}

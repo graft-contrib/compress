@@ -1,0 +1,28 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress_parallel"
+
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/lz4",
+}
+
+// Values
+pub fn compress_gzip(Bytes, level? : Int32, chunk_size? : Int32) -> Bytes
+
+pub fn compress_lz4(Bytes, block_max_size? : @lz4.BlockMaxSize, block_checksum? : Bool, content_checksum? : Bool, level? : Int32) -> Bytes
+
+pub fn compress_zlib(Bytes, level? : Int32, chunk_size? : Int32) -> Bytes
+
+pub fn compress_zstd(Bytes, level? : Int32, chunk_size? : Int32, content_checksum? : Bool) -> Bytes
+
+pub fn decompress_lz4(Bytes, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn decompress_zstd(Bytes, max_output_bytes? : Int32, max_window_bytes? : Int32, dictionary? : Bytes) -> Bytes raise @compress.CompressError
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

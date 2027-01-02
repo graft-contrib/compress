@@ -1,0 +1,238 @@
+///|
+/// Computes the tuple of per-stage associated `Codec::Header` types for a
+/// positional pipeline `(C0, C1, ...)`.
+pub type PipelineOutput[Stages : Tuple] = match Stages {
+  () => ()
+  (C, ..Rest) => (C::Header, ..PipelineOutput[Rest])
+}
+
+///|
+/// Computes the tuple of per-stage associated `Codec::Options` types for a
+/// positional pipeline `(C0, C1, ...)`.
+pub type PipelineOptions[Stages : Tuple] = match Stages {
+  () => ()
+  (C, ..Rest) => (C::Options, ..PipelineOptions[Rest])
+}
+
+///|
+/// Computes the NamedTuple of per-stage associated `Codec::Header` types for
+/// a named compression pipeline `#(inner : C0, outer : C1, ...)`.
+pub type PipelineHeaders[R : NamedTuple] = match R {
+  #() => #()
+  #(K : C, ..Rest) => #(K : C::Header, ..PipelineHeaders[Rest])
+}
+
+///|
+/// Static stage count of a positional or named codec pipeline.
+pub type StageCount[Stages] = match Stages {
+  () => 0
+  (_, ..Rest) => 1 + StageCount[Rest]
+  #() => 0
+  #(K : _, ..Rest) => 1 + StageCount[Rest]
+  Other => CompileError["StageCount expects a Tuple or NamedTuple of Codecs, got ", Other]
+}
+
+///|
+/// Materializes the static stage count of pipeline `Stages` as an `Int32` literal.
+#graft.monomorph
+pub fn[Stages] stage_count() -> Int32 {
+  @tuple.size_of[Stages]()
+}
+
+///|
+/// Builds the default `PipelineOptions[Stages]` tuple for every stage in `stages`.
+#graft.monomorph
+pub fn[Stages : Tuple] default_pipeline_options(
+  stages : Stages,
+) -> PipelineOptions[Stages] where All[Stages, Codec] {
+  #inline match Stages {
+    () => ()
+    (C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      @tuple.cons_head(
+        stage_head.default_options(),
+        default_pipeline_options[Rest](stage_tail),
+      )
+    }
+  }
+}
+
+///|
+/// Compresses `data` sequentially through every codec stage in `stages`
+/// (first stage innermost, last stage outermost) with zero virtualization.
+#graft.monomorph
+pub fn[Stages : Tuple] encode_pipeline(
+  stages : Stages,
+  data : BytesView,
+) -> Bytes where All[Stages, Codec] {
+  #inline match Stages {
+    () => data.to_owned()
+    (C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      let opts = stage_head.default_options()
+      let next = stage_head.encode(data, opts)
+      encode_pipeline[Rest](stage_tail, next[:])
+    }
+  }
+}
+
+///|
+/// Compresses `data` sequentially through `stages` using per-stage typed
+/// `PipelineOptions[Stages]`.
+#graft.monomorph
+pub fn[Stages : Tuple] encode_pipeline_with(
+  stages : Stages,
+  opts : PipelineOptions[Stages],
+  data : BytesView,
+) -> Bytes where All[Stages, Codec] {
+  #inline match Stages {
+    () => data.to_owned()
+    (C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      let (head_opt, tail_opts) = @tuple.split_head(opts)
+      let next = stage_head.encode(data, head_opt)
+      encode_pipeline_with[Rest](stage_tail, tail_opts, next[:])
+    }
+  }
+}
+
+///|
+/// Decompresses `data` in reverse stage order (outermost stage unwrapped first,
+/// innermost stage last), enforcing ambient `OutputBudget` on empty-pipeline
+/// identity output and every decoded stage output (never falsely rejecting
+/// outer compressed framing bytes of non-empty pipelines).
+#graft.monomorph
+pub fn[Stages : Tuple] decode_pipeline(
+  stages : Stages,
+  data : BytesView,
+) using (
+  budget : OutputBudget,
+) -> Bytes raise @compress.CompressError where All[Stages, Codec] {
+  #inline match Stages {
+    () => {
+      if data.length() > budget.max_output_bytes {
+        raise @compress.CompressError::output_limit_exceeded(
+          limit=budget.max_output_bytes,
+          observed=data.length(),
+        )
+      }
+      data.to_owned()
+    }
+    (C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      #inline match Rest {
+        () => stage_head.decode(data, budget.max_output_bytes)
+        _ => {
+          let inner = decode_pipeline[Rest](stage_tail, data)
+          stage_head.decode(inner[:], budget.max_output_bytes)
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Decompresses `data` in reverse stage order while inspecting every stage's
+/// typed `Codec::Header`, returning `(plaintext, PipelineOutput[Stages])`.
+#graft.monomorph
+pub fn[Stages : Tuple] decode_pipeline_with_headers(
+  stages : Stages,
+  data : BytesView,
+) using (budget : OutputBudget) -> (
+  Bytes,
+  PipelineOutput[Stages],
+) raise @compress.CompressError where All[Stages, Codec] {
+  #inline match Stages {
+    () => {
+      if data.length() > budget.max_output_bytes {
+        raise @compress.CompressError::output_limit_exceeded(
+          limit=budget.max_output_bytes,
+          observed=data.length(),
+        )
+      }
+      (data.to_owned(), ())
+    }
+    (C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      #inline match Rest {
+        () => {
+          let head_hdr = stage_head.inspect_header(data)
+          let plain = stage_head.decode(data, budget.max_output_bytes)
+          (plain, @tuple.cons_head(head_hdr, ()))
+        }
+        _ => {
+          let (inner, tail_headers) = decode_pipeline_with_headers[Rest](
+            stage_tail,
+            data,
+          )
+          let head_hdr = stage_head.inspect_header(inner[:])
+          let plain = stage_head.decode(inner[:], budget.max_output_bytes)
+          (plain, @tuple.cons_head(head_hdr, tail_headers))
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Compresses `data` sequentially through a labeled `NamedTuple` pipeline
+/// `#(inner = ..., outer = ...)`.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_named_pipeline(
+  stages : R,
+  data : BytesView,
+) -> Bytes where All[R, Codec] {
+  #inline match R {
+    #() => data.to_owned()
+    #(K : C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      let opts = stage_head.default_options()
+      let next = stage_head.encode(data, opts)
+      encode_named_pipeline[Rest](stage_tail, next[:])
+    }
+  }
+}
+
+///|
+/// Decompresses a labeled `NamedTuple` pipeline in reverse stage order,
+/// returning `(plaintext, PipelineHeaders[R])` with each stage's parsed header
+/// stored under its original label.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_named_pipeline_with_headers(
+  stages : R,
+  data : BytesView,
+) using (budget : OutputBudget) -> (
+  Bytes,
+  PipelineHeaders[R],
+) raise @compress.CompressError where All[R, Codec] {
+  #inline match R {
+    #() => {
+      if data.length() > budget.max_output_bytes {
+        raise @compress.CompressError::output_limit_exceeded(
+          limit=budget.max_output_bytes,
+          observed=data.length(),
+        )
+      }
+      (data.to_owned(), #())
+    }
+    #(K : C, ..Rest) => {
+      let (stage_head, stage_tail) = @tuple.split_head(stages)
+      #inline match Rest {
+        #() => {
+          let head_hdr = stage_head.inspect_header(data)
+          let plain = stage_head.decode(data, budget.max_output_bytes)
+          (plain, @tuple.cons_named[K](head_hdr, #()))
+        }
+        _ => {
+          let (inner, tail_headers) = decode_named_pipeline_with_headers[Rest](
+            stage_tail,
+            data,
+          )
+          let head_hdr = stage_head.inspect_header(inner[:])
+          let plain = stage_head.decode(inner[:], budget.max_output_bytes)
+          (plain, @tuple.cons_named[K](head_hdr, tail_headers))
+        }
+      }
+    }
+  }
+}

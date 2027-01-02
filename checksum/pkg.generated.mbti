@@ -1,0 +1,89 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress/checksum"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn adler32(BytesView) -> UInt32
+
+pub fn adler32_combine(UInt32, UInt32, Int64) -> UInt32
+
+pub fn crc32(BytesView) -> UInt32
+
+pub fn crc32_combine(UInt32, UInt32, Int64) -> UInt32
+
+pub fn crc32_local(BytesView) -> UInt32
+
+pub fn crc32c(BytesView) -> UInt32
+
+pub fn crc32c_combine(UInt32, UInt32, Int64) -> UInt32
+
+pub fn crc32c_local(BytesView) -> UInt32
+
+pub fn xxh32(BytesView, seed? : UInt32) -> UInt32
+
+pub fn xxh3_64(BytesView, seed? : UInt64) -> UInt64
+
+pub fn xxh3_64_hex(BytesView, seed? : UInt64) -> String
+
+pub fn xxh64(BytesView, seed? : UInt64) -> UInt64
+
+pub fn xxh64_array(Array[Byte], Int32, Int32, seed? : UInt64) -> UInt64
+
+pub fn xxh64_hex(BytesView, seed? : UInt64) -> String
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+type Adler32
+pub fn Adler32::new() -> Self
+pub fn Adler32::reset(Self) -> Unit
+pub fn Adler32::update(Self, BytesView) -> Unit
+pub fn Adler32::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Adler32::value(Self) -> UInt32
+
+#derive(Eq, @debug.Debug)
+type Crc32
+pub fn Crc32::new() -> Self
+pub fn Crc32::reset(Self) -> Unit
+pub fn Crc32::update(Self, BytesView) -> Unit
+pub fn Crc32::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Crc32::update_fixed(Self, FixedArray[Byte], Int32, Int32) -> Unit
+pub fn Crc32::value(Self) -> UInt32
+
+#derive(Eq, @debug.Debug)
+type Crc32c
+pub fn Crc32c::new() -> Self
+pub fn Crc32c::reset(Self) -> Unit
+pub fn Crc32c::update(Self, BytesView) -> Unit
+pub fn Crc32c::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Crc32c::update_fixed(Self, FixedArray[Byte], Int32, Int32) -> Unit
+pub fn Crc32c::value(Self) -> UInt32
+
+type Xxh3
+pub fn Xxh3::new(seed? : UInt64) -> Self
+pub fn Xxh3::reset(Self, seed? : UInt64) -> Unit
+pub fn Xxh3::update(Self, BytesView) -> Unit
+pub fn Xxh3::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Xxh3::value(Self) -> UInt64
+
+type Xxh32
+pub fn Xxh32::new(seed? : UInt32) -> Self
+pub fn Xxh32::reset(Self, seed? : UInt32) -> Unit
+pub fn Xxh32::update(Self, BytesView) -> Unit
+pub fn Xxh32::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Xxh32::value(Self) -> UInt32
+
+type Xxh64
+pub fn Xxh64::new(seed? : UInt64) -> Self
+pub fn Xxh64::reset(Self, seed? : UInt64) -> Unit
+pub fn Xxh64::update(Self, BytesView) -> Unit
+pub fn Xxh64::update_array(Self, Array[Byte], Int32, Int32) -> Unit
+pub fn Xxh64::value(Self) -> UInt64
+
+// Type aliases
+
+// Traits

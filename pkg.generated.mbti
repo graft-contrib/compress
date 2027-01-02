@@ -1,0 +1,80 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const DEFAULT_MAX_OUTPUT_BYTES : Int32 = 67108864
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror CompressError {
+  Truncated(String)
+  InvalidHeader(String)
+  InvalidStream(String)
+  ChecksumMismatch(String)
+  LengthMismatch(String)
+  DictionaryRequired
+  DictionaryMismatch
+  TrailingData
+  OutputLimitExceeded(limit~ : Int32, observed~ : Int32)
+  Unsupported(String)
+  InvalidArgument(String)
+}
+pub fn CompressError::checksum_mismatch(String) -> Self
+pub fn CompressError::dictionary_mismatch() -> Self
+pub fn CompressError::dictionary_required() -> Self
+pub fn CompressError::invalid_argument(String) -> Self
+pub fn CompressError::invalid_header(String) -> Self
+pub fn CompressError::invalid_stream(String) -> Self
+pub fn CompressError::length_mismatch(String) -> Self
+pub fn CompressError::output_limit_exceeded(limit~ : Int32, observed~ : Int32) -> Self
+pub fn CompressError::to_string(Self) -> String
+pub fn CompressError::trailing_data() -> Self
+pub fn CompressError::truncated(String) -> Self
+pub fn CompressError::unsupported(String) -> Self
+pub impl Show for CompressError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Action {
+  Continue
+  SyncFlush
+  Finish
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Decompressed {
+  data : Bytes
+  consumed : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Status {
+  Done
+  NeedMoreInput
+  NeedMoreOutput
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct StepResult {
+  status : Status
+  consumed : Int32
+  produced : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Strategy {
+  Standard(level~ : Int32)
+  Split(level~ : Int32)
+  Optimal(iterations~ : Int32)
+}
+pub fn Strategy::best() -> Self
+pub fn Strategy::default() -> Self
+pub fn Strategy::fast() -> Self
+
+// Type aliases
+
+// Traits

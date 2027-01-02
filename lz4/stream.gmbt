@@ -1,0 +1,530 @@
+///|
+/// Streaming LZ4 Frame Format v1.6.4 encoder (supports independent and linked
+/// 64 KiB history blocks, optional block/content XXH32 checksums).
+struct FrameEncoder {
+  options : FrameOptions
+  level : Int32
+  out : Array[Byte]
+  pending : Array[Byte]
+  history : Array[Byte]
+  content_hash : @checksum.Xxh32
+  mut finished : Bool
+}
+
+///|
+/// Creates a new streaming LZ4 frame encoder. `content_size` is cleared in the
+/// frame header because total stream length is unknown at creation time.
+pub fn FrameEncoder::new(
+  options~ : FrameOptions = FrameOptions::default(),
+  level~ : Int32 = 0,
+) -> FrameEncoder {
+  let eff_opts : FrameOptions = {
+    block_max_size: options.block_max_size,
+    block_independent: options.block_independent,
+    block_checksum: options.block_checksum,
+    content_checksum: options.content_checksum,
+    content_size: false,
+  }
+  let out : Array[Byte] = []
+  write_frame_header(out, eff_opts, 0)
+  {
+    options: eff_opts,
+    level,
+    out,
+    pending: [],
+    history: [],
+    content_hash: @checksum.Xxh32::new(seed=0U),
+    finished: false,
+  }
+}
+
+///|
+fn trim_lz4_history(history : Array[Byte]) -> Unit {
+  if history.length() > LZ4_MAX_DISTANCE {
+    let drop = history.length() - LZ4_MAX_DISTANCE
+    let kept : Array[Byte] = Array::makei(
+      LZ4_MAX_DISTANCE,
+      fn(i) { history[drop + i] },
+    )
+    history.clear()
+    for b in kept {
+      history.push(b)
+    }
+  }
+}
+
+///|
+fn write_stream_block_payload(
+  blk : BytesView,
+  level : Int32,
+  history : Array[Byte],
+) using (out : Array[Byte], opts : FrameOptions) -> Unit {
+  let blk_len = blk.length()
+  let comp = if opts.block_independent || history.is_empty() {
+    compress_block_level(b"" [:], blk, level)
+  } else {
+    let hist_bytes = Bytes::from_array(history)
+    compress_block_level(hist_bytes[:], blk, level)
+  }
+  if comp.length() < blk_len {
+    push_le_u32(out, comp.length().reinterpret_as_uint())
+    for b in comp {
+      out.push(b)
+    }
+    if opts.block_checksum {
+      push_le_u32(out, @checksum.xxh32(comp[:], seed=0U))
+    }
+  } else {
+    push_le_u32(out, blk_len.reinterpret_as_uint() | 0x80000000U)
+    for b in blk {
+      out.push(b)
+    }
+    if opts.block_checksum {
+      push_le_u32(out, @checksum.xxh32(blk, seed=0U))
+    }
+  }
+  if !opts.block_independent {
+    for b in blk {
+      history.push(b)
+    }
+    trim_lz4_history(history)
+  }
+}
+
+///|
+fn FrameEncoder::emit_block(self : FrameEncoder, blk_len : Int32) -> Unit {
+  if blk_len <= 0 {
+    return
+  }
+  let blk = Bytes::from_array(self.pending)[:blk_len]
+  given _out : Array[Byte] = self.out
+  given _opts : FrameOptions = self.options
+  write_stream_block_payload(blk, self.level, self.history)
+  let rem = self.pending.length() - blk_len
+  if rem == 0 {
+    self.pending.clear()
+  } else {
+    let rest : Array[Byte] = Array::makei(
+      rem,
+      fn(i) { self.pending[blk_len + i] },
+    )
+    self.pending.clear()
+    for b in rest {
+      self.pending.push(b)
+    }
+  }
+}
+
+///|
+/// Appends uncompressed bytes to the streaming LZ4 frame encoder.
+pub fn FrameEncoder::write(self : FrameEncoder, data : BytesView) -> Unit {
+  if self.finished || data.length() == 0 {
+    return
+  }
+  if self.options.content_checksum {
+    self.content_hash.update(data)
+  }
+  let max_blk = self.options.block_max_size.bytes()
+  for b in data {
+    self.pending.push(b)
+    if self.pending.length() >= max_blk {
+      self.emit_block(max_blk)
+    }
+  }
+}
+
+///|
+/// Flushes the final block, EndMark, and optional content checksum, returning
+/// the complete LZ4 frame bytes.
+pub fn FrameEncoder::finish(self : FrameEncoder) -> Bytes {
+  if !self.finished {
+    while !self.pending.is_empty() {
+      let max_blk = self.options.block_max_size.bytes()
+      let n = if self.pending.length() < max_blk {
+        self.pending.length()
+      } else {
+        max_blk
+      }
+      self.emit_block(n)
+    }
+    push_le_u32(self.out, 0U)
+    if self.options.content_checksum {
+      push_le_u32(self.out, self.content_hash.value())
+    }
+    self.finished = true
+  }
+  Bytes::from_array(self.out)
+}
+
+///|
+priv enum Lz4DecPhase {
+  Header
+  Blocks
+  FrameEnd
+  ContentCsum
+}
+
+///|
+priv struct Lz4StreamBudget {
+  max_output_bytes : Int32
+  max_blk : Int32
+  total_produced : Int32
+}
+
+///|
+fn try_parse_stream_header(input : Array[Byte], pos : Int32) -> #(
+  block_indep : Bool,
+  has_block_csum : Bool,
+  has_content_csum : Bool,
+  max_blk : Int32,
+  expected_size : UInt64?,
+  next_pos : Int32,
+)? raise @compress.CompressError {
+  let n = input.length()
+  if n - pos < 7 {
+    return None
+  }
+  let flg = input[pos + 4].to_int()
+  let bd = input[pos + 5].to_int()
+  let has_csize = (flg & 0x08) != 0
+  let has_dict = (flg & 0x01) != 0
+  let hdr_len = 4 + 2 + (if has_csize { 8 } else { 0 }) +
+    (if has_dict { 4 } else { 0 }) +
+    1
+  if n - pos < hdr_len {
+    return None
+  }
+  guard ((flg >> 6) & 0x03) == 1 else {
+    raise @compress.CompressError::invalid_header(
+      "lz4: unsupported frame version",
+    )
+  }
+  guard (flg & 0x02) == 0 else {
+    raise @compress.CompressError::invalid_header("lz4: reserved FLG bit set")
+  }
+  guard block_max_size_from_bd(bd) is Some(max_blk_enum) else {
+    raise @compress.CompressError::invalid_header("lz4: invalid BD byte")
+  }
+  let mut hpos = pos + 6
+  let mut expected_size : UInt64? = None
+  if has_csize {
+    expected_size = Some(read_le_u64_arr(input, hpos))
+    hpos += 8
+  }
+  if has_dict {
+    let dict_id = lz4_read_le_u32_arr(input, hpos)
+    hpos += 4
+    if dict_id != 0U {
+      raise @compress.CompressError::unsupported(
+        "lz4: external preset dictionary not supported",
+      )
+    }
+  }
+  let hdr_hash = @checksum.Xxh32::new(seed=0U)
+  hdr_hash.update_array(input, pos + 4, hpos - (pos + 4))
+  let exp_hc = ((hdr_hash.value() >> 8) & 0xFFU).reinterpret_as_int()
+  let act_hc = input[hpos].to_int()
+  guard exp_hc == act_hc else {
+    raise @compress.CompressError::checksum_mismatch(
+      "lz4 header: expected \{exp_hc}, actual \{act_hc}",
+    )
+  }
+  Some(
+    #(
+      block_indep = (flg & 0x20) != 0,
+      has_block_csum = (flg & 0x10) != 0,
+      has_content_csum = (flg & 0x04) != 0,
+      max_blk = max_blk_enum.bytes(),
+      expected_size~,
+      next_pos = hpos + 1,
+    ),
+  )
+}
+
+///|
+fn try_read_stream_block(
+  input : Array[Byte],
+  pos : Int32,
+  raw_size : UInt32,
+  has_block_csum : Bool,
+) -> #(
+  is_uncomp : Bool,
+  blk_start : Int32,
+  blk_bytes : Int32,
+  next_pos : Int32,
+)? raise @compress.CompressError {
+  let n = input.length()
+  let is_uncomp = (raw_size & 0x80000000U) != 0U
+  let blk_bytes_u = raw_size & 0x7FFFFFFFU
+  let trailer = if has_block_csum { 4UL } else { 0UL }
+  if (n - pos - 4).to_uint64() < blk_bytes_u.to_uint64() + trailer {
+    return None
+  }
+  let blk_bytes = blk_bytes_u.reinterpret_as_int()
+  let blk_start = pos + 4
+  if has_block_csum {
+    let exp_bc = lz4_read_le_u32_arr(input, blk_start + blk_bytes)
+    let blk_hash = @checksum.Xxh32::new(seed=0U)
+    blk_hash.update_array(input, blk_start, blk_bytes)
+    let act_bc = blk_hash.value()
+    guard exp_bc == act_bc else {
+      raise @compress.CompressError::checksum_mismatch(
+        "lz4 block: expected \{exp_bc}, actual \{act_bc}",
+      )
+    }
+  }
+  let next_pos = blk_start + blk_bytes + (if has_block_csum { 4 } else { 0 })
+  Some(#(is_uncomp~, blk_start~, blk_bytes~, next_pos~))
+}
+
+///|
+fn decode_stream_block_into(
+  input : Array[Byte],
+  block_indep : Bool,
+  history : Array[Byte],
+  blk : #(is_uncomp : Bool, blk_start : Int32, blk_bytes : Int32),
+  out_chunk : Array[Byte],
+) using (budget : Lz4StreamBudget) -> Int32 raise @compress.CompressError {
+  let #(is_uncomp~, blk_start~, blk_bytes~) = blk
+  let rem_budget = budget.max_output_bytes - budget.total_produced
+  let blk_budget = if budget.max_blk < rem_budget {
+    budget.max_blk
+  } else {
+    rem_budget
+  }
+  let before_out = out_chunk.length()
+  if is_uncomp {
+    guard blk_bytes <= budget.max_blk else {
+      raise @compress.CompressError::invalid_stream(
+        "lz4: uncompressed block exceeds BlockMaxSize",
+      )
+    }
+    guard blk_bytes <= rem_budget else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=budget.max_output_bytes,
+        observed=budget.max_output_bytes,
+      )
+    }
+    for i in 0..<blk_bytes {
+      out_chunk.push(input[blk_start + i])
+    }
+  } else {
+    let blk_bytes_buf = Bytes::makei(blk_bytes, fn(i) { input[blk_start + i] })
+    let blk_view = blk_bytes_buf[:]
+    if block_indep || history.is_empty() {
+      decompress_block_into(blk_view, out_chunk, before_out, blk_budget)
+    } else {
+      let hist_len = history.length()
+      let work : Array[Byte] = Array::makei(hist_len, fn(i) { history[i] })
+      decompress_block_into(blk_view, work, 0, blk_budget)
+      for i in hist_len..<work.length() {
+        out_chunk.push(work[i])
+      }
+    }
+  }
+  out_chunk.length() - before_out
+}
+
+///|
+/// Incremental streaming LZ4 Frame Format v1.6.4 decoder.
+struct FrameDecoder {
+  max_output_bytes : Int32
+  input : Array[Byte]
+  mut pos : Int32
+  mut phase : Lz4DecPhase
+  mut block_indep : Bool
+  mut has_block_csum : Bool
+  mut has_content_csum : Bool
+  mut max_blk : Int32
+  mut expected_size : UInt64?
+  mut frame_produced : UInt64
+  mut total_produced : Int32
+  history : Array[Byte]
+  content_hash : @checksum.Xxh32
+}
+
+///|
+pub fn FrameDecoder::new(
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> FrameDecoder {
+  {
+    max_output_bytes,
+    input: [],
+    pos: 0,
+    phase: .Header,
+    block_indep: true,
+    has_block_csum: false,
+    has_content_csum: false,
+    max_blk: 65536,
+    expected_size: None,
+    frame_produced: 0UL,
+    total_produced: 0,
+    history: [],
+    content_hash: @checksum.Xxh32::new(seed=0U),
+  }
+}
+
+///|
+fn FrameDecoder::compact_input(self : FrameDecoder) -> Unit {
+  if self.pos >= 65536 && self.pos * 2 >= self.input.length() {
+    let rem = self.input.length() - self.pos
+    if rem == 0 {
+      self.input.clear()
+    } else {
+      let rest : Array[Byte] = Array::makei(
+        rem,
+        fn(i) { self.input[self.pos + i] },
+      )
+      self.input.clear()
+      for b in rest {
+        self.input.push(b)
+      }
+    }
+    self.pos = 0
+  }
+}
+
+///|
+/// Feeds an arbitrary chunk of compressed LZ4 frame bytes and returns any newly
+/// decoded output bytes produced so far.
+pub fn FrameDecoder::push(
+  self : FrameDecoder,
+  chunk : BytesView,
+) -> Bytes raise @compress.CompressError {
+  for b in chunk {
+    self.input.push(b)
+  }
+  let n = self.input.length()
+  let out_chunk : Array[Byte] = []
+  while true {
+    match self.phase {
+      Header | FrameEnd => {
+        if n - self.pos < 4 {
+          break
+        }
+        let magic = lz4_read_le_u32_arr(self.input, self.pos)
+        if (magic & LZ4_SKIPPABLE_MAGIC_MASK) == LZ4_SKIPPABLE_MAGIC_BASE {
+          if n - self.pos < 8 {
+            break
+          }
+          let skip_len = lz4_read_le_u32_arr(
+            self.input,
+            self.pos + 4,
+          ).to_uint64()
+          if (n - self.pos - 8).to_uint64() < skip_len {
+            break
+          }
+          self.pos += 8 + skip_len.to_int()
+          self.phase = .FrameEnd
+          continue
+        }
+        guard magic == LZ4_FRAME_MAGIC else {
+          raise @compress.CompressError::invalid_header("lz4: bad frame magic")
+        }
+        guard try_parse_stream_header(self.input, self.pos) is Some(
+          #(
+            block_indep~,
+            has_block_csum~,
+            has_content_csum~,
+            max_blk~,
+            expected_size~,
+            next_pos~,
+          )
+        ) else {
+          break
+        }
+        self.block_indep = block_indep
+        self.has_block_csum = has_block_csum
+        self.has_content_csum = has_content_csum
+        self.max_blk = max_blk
+        self.expected_size = expected_size
+        self.frame_produced = 0UL
+        self.history.clear()
+        self.content_hash.reset()
+        self.pos = next_pos
+        self.phase = .Blocks
+      }
+      Blocks => {
+        if n - self.pos < 4 {
+          break
+        }
+        let raw_size = lz4_read_le_u32_arr(self.input, self.pos)
+        if raw_size == 0U {
+          self.pos += 4
+          if self.expected_size is Some(exp_len) {
+            guard self.frame_produced == exp_len else {
+              raise @compress.CompressError::length_mismatch(
+                "lz4: expected \{exp_len} bytes, actual \{self.frame_produced}",
+              )
+            }
+          }
+          self.phase = if self.has_content_csum {
+            .ContentCsum
+          } else {
+            .FrameEnd
+          }
+          continue
+        }
+        guard try_read_stream_block(
+          self.input,
+          self.pos,
+          raw_size,
+          self.has_block_csum,
+        ) is Some(#(is_uncomp~, blk_start~, blk_bytes~, next_pos~)) else {
+          break
+        }
+        self.pos = next_pos
+        let before_out = out_chunk.length()
+        given _budget : Lz4StreamBudget = {
+          max_output_bytes: self.max_output_bytes,
+          max_blk: self.max_blk,
+          total_produced: self.total_produced,
+        }
+        let produced = decode_stream_block_into(
+          self.input,
+          self.block_indep,
+          self.history,
+          #(is_uncomp~, blk_start~, blk_bytes~),
+          out_chunk,
+        )
+        self.total_produced += produced
+        self.frame_produced += produced.to_uint64()
+        if self.has_content_csum && produced > 0 {
+          self.content_hash.update_array(out_chunk, before_out, produced)
+        }
+        if !self.block_indep && produced > 0 {
+          for i in before_out..<out_chunk.length() {
+            self.history.push(out_chunk[i])
+          }
+          trim_lz4_history(self.history)
+        }
+      }
+      ContentCsum => {
+        if n - self.pos < 4 {
+          break
+        }
+        let exp_cc = lz4_read_le_u32_arr(self.input, self.pos)
+        let act_cc = self.content_hash.value()
+        guard exp_cc == act_cc else {
+          raise @compress.CompressError::checksum_mismatch(
+            "lz4 content: expected \{exp_cc}, actual \{act_cc}",
+          )
+        }
+        self.pos += 4
+        self.phase = .FrameEnd
+      }
+    }
+  }
+  self.compact_input()
+  Bytes::from_array(out_chunk)
+}
+
+///|
+/// Verifies that the decoder ended on a frame boundary (no truncated frame).
+pub fn FrameDecoder::finish(
+  self : FrameDecoder,
+) -> Unit raise @compress.CompressError {
+  guard self.phase is FrameEnd && self.pos == self.input.length() else {
+    raise @compress.CompressError::truncated("lz4: incomplete frame at EOF")
+  }
+}

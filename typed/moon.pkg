@@ -1,0 +1,16 @@
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/checksum",
+  "graft-contrib/compress/flate",
+  "graft-contrib/compress/zlib",
+  "graft-contrib/compress/gzip",
+  "graft-contrib/compress/lz4",
+  "graft-contrib/compress/zstd",
+}
+
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/lz4",
+} for "test"
+
+pkgtype(kind: "library")

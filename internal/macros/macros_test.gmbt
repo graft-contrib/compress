@@ -1,0 +1,81 @@
+///|
+fn mk_site(raw_body : String, const_name~ : String = "") -> @elab.DeclSite {
+  @elab.DeclSite::ConstExpr(
+    macro_alias="cgen",
+    name="test",
+    const_name~,
+    is_pub=false,
+    delim="brace",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn render_out(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) => items.render_debug()
+    Replace(q) => q.render_debug()
+  }
+}
+
+///|
+test "crc32_tables generates IEEE and Castagnoli slice0 tables" {
+  let out = @macros.macro_crc32_tables(
+    @elab.DeclCtx::mock(),
+    mk_site("crc32_ieee_tables = 0xEDB88320; crc32c_tables = 0x82F63B78;"),
+  )
+  let code = render_out(out)
+  assert_true(code.contains("0U"))
+  assert_true(code.contains("1996959894U"))
+  assert_true(code.contains("4067132163U"))
+  assert_true(code.contains("expand_crc32_slices"))
+}
+
+///|
+test "deflate_tables computes exact RFC 1951 length and distance bases" {
+  let out = @macros.macro_deflate_tables(@elab.DeclCtx::mock(), mk_site(""))
+  let code = render_out(out)
+  assert_true(code.contains("deflate_len_base"))
+  assert_true(code.contains("258"))
+  assert_true(code.contains("24577"))
+  assert_true(code.contains("deflate_fixed_litlen_lengths"))
+}
+
+///|
+test "zstd_tables computes exact RFC 8878 baselines and predefined FSE counts" {
+  let out = @macros.macro_zstd_tables(@elab.DeclCtx::mock(), mk_site(""))
+  let code = render_out(out)
+  assert_true(code.contains("65536"))
+  assert_true(code.contains("65539"))
+  assert_true(code.contains("zstd_predef_ll_counts"))
+  assert_true(code.contains("zstd_predef_ml_counts"))
+  assert_true(code.contains("zstd_predef_of_counts"))
+}
+
+///|
+test "bit_rev_table computes 8-bit reversal table" {
+  let out = @macros.macro_bit_rev_table(
+    @elab.DeclCtx::mock(),
+    mk_site("make_bit_rev8, 8"),
+  )
+  let code = render_out(out)
+  assert_true(code.contains("fn make_bit_rev8() -> FixedArray[Int32]"))
+  assert_true(code.contains("128"))
+}
+
+///|
+test "error_ctors and deflate_adapter emit valid code" {
+  let e = @macros.macro_error_ctors(
+    @elab.DeclCtx::mock(),
+    mk_site("CompressError; Truncated(msg: String); TrailingData;"),
+  )
+  let e_code = render_out(e)
+  assert_true(e_code.contains("pub fn CompressError::truncated("))
+  assert_true(e_code.contains("msg : String"))
+  assert_true(e_code.contains("pub fn CompressError::trailing_data()"))
+  let d = @macros.macro_deflate_adapter(@elab.DeclCtx::mock(), mk_site("zlib"))
+  let d_code = render_out(d)
+  assert_true(d_code.contains("pub fn Decoder::unused_input"))
+}

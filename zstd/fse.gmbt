@@ -1,0 +1,654 @@
+///|
+/// RFC 8878 reverse bitstream reader (scans last byte for sentinel `1`-bit,
+/// reads MSB-first backwards toward byte 0, zero-pads safely past start).
+priv struct RevBitReader {
+  data : BytesView
+  mut byte_pos : Int32
+  mut bit_buf : UInt64
+  mut bits_avail : Int32
+  mut total_bits_left : Int32
+}
+
+///|
+fn RevBitReader::new(
+  data : BytesView,
+) -> RevBitReader raise @compress.CompressError {
+  let n = data.length()
+  guard n > 0 else {
+    raise @compress.CompressError::truncated("zstd: empty reverse bitstream")
+  }
+  let last = data[n - 1].to_int()
+  guard last != 0 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: zero last byte in reverse bitstream",
+    )
+  }
+  let mut top_bit = 7
+  while top_bit >= 0 && ((last >> top_bit) & 1) == 0 {
+    top_bit -= 1
+  }
+  let total_bits = (n - 1) * 8 + top_bit
+  {
+    data,
+    byte_pos: n - 2,
+    bit_buf: (last & ((1 << top_bit) - 1)).to_uint64(),
+    bits_avail: top_bit,
+    total_bits_left: total_bits,
+  }
+}
+
+///|
+fn RevBitReader::refill(self : RevBitReader) -> Unit {
+  while self.bits_avail <= 56 && self.byte_pos >= 0 {
+    self.bit_buf = (self.bit_buf << 8) | self.data[self.byte_pos].to_uint64()
+    self.byte_pos -= 1
+    self.bits_avail += 8
+  }
+}
+
+///|
+/// Reads `nbits` (0..32) from the reverse bitstream, zero-padding past start per RFC 8878.
+fn RevBitReader::read_bits(self : RevBitReader, nbits : Int32) -> UInt32 {
+  if nbits == 0 {
+    return 0U
+  }
+  self.refill()
+  self.total_bits_left -= nbits
+  if nbits <= self.bits_avail {
+    let shift = self.bits_avail - nbits
+    let mask = if nbits == 32 { 0xFFFFFFFFUL } else { (1UL << nbits) - 1UL }
+    let val = ((self.bit_buf >> shift) & mask).to_uint()
+    self.bits_avail -= nbits
+    let rem_mask = if self.bits_avail == 0 {
+      0UL
+    } else if self.bits_avail >= 64 {
+      0xFFFFFFFFFFFFFFFFUL
+    } else {
+      (1UL << self.bits_avail) - 1UL
+    }
+    self.bit_buf = self.bit_buf & rem_mask
+    val
+  } else {
+    let avail = if self.bits_avail > 0 { self.bits_avail } else { 0 }
+    let val = if avail > 0 {
+      (self.bit_buf << (nbits - avail)).to_uint()
+    } else {
+      0U
+    }
+    self.bit_buf = 0UL
+    self.bits_avail = 0
+    val
+  }
+}
+
+///|
+fn rev_read_bits(nbits : Int32) using (br : RevBitReader) -> UInt32 {
+  br.read_bits(nbits)
+}
+
+///|
+/// Returns the number of unread bits remaining (negative after zero-padded over-read).
+fn RevBitReader::bits_remaining(self : RevBitReader) -> Int32 {
+  self.total_bits_left
+}
+
+///|
+/// Forward-positioned MSB-aligned reverse bitstream writer (matches RFC 8878 §4.1.1).
+priv struct RevBitWriter {
+  out : Array[Byte]
+  mut container : UInt64
+  mut bit_pos : Int32
+}
+
+///|
+fn RevBitWriter::new() -> RevBitWriter {
+  { out: [], container: 0UL, bit_pos: 0, }
+}
+
+///|
+fn RevBitWriter::write_bits(
+  self : RevBitWriter,
+  val : UInt32,
+  nbits : Int32,
+) -> Unit {
+  if nbits == 0 {
+    return
+  }
+  let mask = if nbits == 32 { 0xFFFFFFFFUL } else { (1UL << nbits) - 1UL }
+  self.container = self.container | ((val.to_uint64() & mask) << self.bit_pos)
+  self.bit_pos += nbits
+  while self.bit_pos >= 8 {
+    self.out.push((self.container & 0xFFUL).to_byte())
+    self.container = self.container >> 8
+    self.bit_pos -= 8
+  }
+}
+
+///|
+fn rev_write_bits(val : UInt32, nbits : Int32) using (
+  bw : RevBitWriter,
+) -> Unit {
+  bw.write_bits(val, nbits)
+}
+
+///|
+fn RevBitWriter::finish(self : RevBitWriter) -> Bytes {
+  self.write_bits(1U, 1)
+  if self.bit_pos > 0 {
+    self.out.push((self.container & 0xFFUL).to_byte())
+    self.container = 0UL
+    self.bit_pos = 0
+  }
+  Bytes::from_array(self.out)
+}
+
+///|
+/// Forward bit reader used exclusively for reading FSE normalized distribution headers.
+priv struct FwdBitReader {
+  data : BytesView
+  mut pos : Int32
+  mut bit_buf : UInt64
+  mut bit_count : Int32
+}
+
+///|
+fn FwdBitReader::new(data : BytesView) -> FwdBitReader {
+  { data, pos: 0, bit_buf: 0UL, bit_count: 0, }
+}
+
+///|
+fn FwdBitReader::fill(self : FwdBitReader) -> Unit {
+  while self.bit_count <= 56 && self.pos < self.data.length() {
+    self.bit_buf = self.bit_buf |
+      (self.data[self.pos].to_uint64() << self.bit_count)
+    self.pos += 1
+    self.bit_count += 8
+  }
+}
+
+///|
+fn fwd_peek(nbits : Int32) using (br : FwdBitReader) -> UInt32 {
+  br.fill()
+  let mask = (1UL << nbits) - 1UL
+  (br.bit_buf & mask).to_uint()
+}
+
+///|
+fn fwd_consume(nbits : Int32) using (br : FwdBitReader) -> Unit {
+  br.bit_buf = br.bit_buf >> nbits
+  br.bit_count -= nbits
+}
+
+///|
+fn FwdBitReader::bytes_consumed(self : FwdBitReader) -> Int32 {
+  let unread_bytes = self.bit_count >> 3
+  self.pos - unread_bytes
+}
+
+///|
+fn high_bit_u32(v : UInt32) -> Int32 {
+  let mut x = v
+  let mut b = 0
+  while x > 1U {
+    x = x >> 1
+    b += 1
+  }
+  b
+}
+
+///|
+/// Reads an RFC 8878 §4.1.1 FSE normalized distribution table.
+fn read_fse_n_count(data : BytesView, max_symbol : Int32, max_log : Int32) -> #(
+  counts : Array[Int32],
+  accuracy_log : Int32,
+  consumed : Int32,
+) raise @compress.CompressError {
+  guard data.length() > 0 else {
+    raise @compress.CompressError::truncated("zstd: empty FSE table header")
+  }
+  given br : FwdBitReader = FwdBitReader::new(data)
+  let accuracy_log = fwd_peek(4).reinterpret_as_int() + 5
+  fwd_consume(4)
+  guard accuracy_log <= max_log else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: FSE accuracy log \{accuracy_log} exceeds max \{max_log}",
+    )
+  }
+  let mut remaining = (1 << accuracy_log) + 1
+  let mut threshold = 1 << accuracy_log
+  let mut nb_bits = accuracy_log + 1
+  let counts : Array[Int32] = Array::make(max_symbol + 1, 0)
+  let mut char_num = 0
+  let mut previous0 = false
+  while remaining > 1 && char_num <= max_symbol {
+    if previous0 {
+      let mut n0 = char_num
+      while true {
+        let bits = fwd_peek(2).reinterpret_as_int()
+        if bits == 3 {
+          fwd_consume(2)
+          n0 += 3
+        } else {
+          fwd_consume(2)
+          n0 += bits
+          break
+        }
+      }
+      if n0 > max_symbol + 1 {
+        raise @compress.CompressError::invalid_stream(
+          "zstd: FSE zero-run exceeds max_symbol",
+        )
+      }
+      char_num = n0
+      if char_num > max_symbol {
+        break
+      }
+    }
+    let max_val = 2 * threshold - 1 - remaining
+    let low = fwd_peek(nb_bits - 1).reinterpret_as_int()
+    let count_raw = if low < max_val {
+      fwd_consume(nb_bits - 1)
+      low
+    } else {
+      let full = fwd_peek(nb_bits).reinterpret_as_int()
+      fwd_consume(nb_bits)
+      if full >= threshold {
+        full - max_val
+      } else {
+        full
+      }
+    }
+    let count = count_raw - 1
+    let abs_count = if count < 0 { -count } else { count }
+    remaining -= abs_count
+    guard remaining >= 1 else {
+      raise @compress.CompressError::invalid_stream(
+        "zstd: FSE probability sum exceeds table size",
+      )
+    }
+    counts[char_num] = count
+    char_num += 1
+    previous0 = count == 0
+    if remaining < threshold {
+      if remaining <= 1 {
+        break
+      }
+      nb_bits = high_bit_u32(remaining.reinterpret_as_uint()) + 1
+      threshold = 1 << (nb_bits - 1)
+    }
+  }
+  guard remaining == 1 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: FSE probability sum != table size",
+    )
+  }
+  let consumed = br.bytes_consumed()
+  guard consumed <= data.length() else {
+    raise @compress.CompressError::truncated("zstd: truncated FSE table")
+  }
+  #(counts~, accuracy_log~, consumed~)
+}
+
+///|
+/// FSE decoding table (RFC 8878 §4.1.1).
+priv struct FseDecodeTable {
+  accuracy_log : Int32
+  symbols : FixedArray[Int32]
+  nb_bits : FixedArray[Int32]
+  new_state_base : FixedArray[Int32]
+}
+
+///|
+fn build_fse_rle_table(sym : Int32) -> FseDecodeTable {
+  {
+    accuracy_log: 0,
+    symbols: FixedArray::make(1, sym),
+    nb_bits: FixedArray::make(1, 0),
+    new_state_base: FixedArray::make(1, 0),
+  }
+}
+
+///|
+fn build_fse_decode_table(
+  counts : Array[Int32],
+  accuracy_log : Int32,
+) -> FseDecodeTable raise @compress.CompressError {
+  let table_size = 1 << accuracy_log
+  let mask = table_size - 1
+  let step = (table_size >> 1) + (table_size >> 3) + 3
+  let symbols = FixedArray::make(table_size, 0)
+  let nb_bits = FixedArray::make(table_size, 0)
+  let new_state_base = FixedArray::make(table_size, 0)
+  let next_state : Array[Int32] = Array::make(counts.length(), 0)
+  let mut high_threshold = table_size - 1
+  for sym in 0..<counts.length() {
+    let c = counts[sym]
+    if c == -1 {
+      symbols[high_threshold] = sym
+      high_threshold -= 1
+      next_state[sym] = 1
+    } else if c > 0 {
+      next_state[sym] = c
+    }
+  }
+  let mut pos = 0
+  for sym in 0..<counts.length() {
+    let c = counts[sym]
+    if c <= 0 {
+      continue
+    }
+    for _ in 0..<c {
+      symbols[pos] = sym
+      pos = (pos + step) & mask
+      while pos > high_threshold {
+        pos = (pos + step) & mask
+      }
+    }
+  }
+  guard pos == 0 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: FSE spread did not wrap to 0",
+    )
+  }
+  for state in 0..<table_size {
+    let sym = symbols[state]
+    let ns = next_state[sym]
+    next_state[sym] = ns + 1
+    let nb = accuracy_log - high_bit_u32(ns.reinterpret_as_uint())
+    nb_bits[state] = nb
+    new_state_base[state] = (ns << nb) - table_size
+  }
+  { accuracy_log, symbols, nb_bits, new_state_base, }
+}
+
+///|
+fn build_predef_fse(
+  ro : ReadOnlyArray[Int32],
+  accuracy_log : Int32,
+) -> FseDecodeTable {
+  let arr : Array[Int32] = Array::makei(ro.length(), fn(i) { ro[i] })
+  build_fse_decode_table(arr, accuracy_log) catch {
+    _ => abort("invalid predefined FSE table")
+  }
+}
+
+///|
+/// FSE encoding table (RFC 8878 `FSE_CTable`).
+priv struct FseEncodeTable {
+  accuracy_log : Int32
+  table_size : Int32
+  state_table : FixedArray[Int32]
+  delta_nb_bits : FixedArray[Int32]
+  delta_find_state : FixedArray[Int32]
+}
+
+///|
+fn build_fse_encode_table(
+  ro : ReadOnlyArray[Int32],
+  accuracy_log : Int32,
+) -> FseEncodeTable {
+  let table_size = 1 << accuracy_log
+  let mask = table_size - 1
+  let step = (table_size >> 1) + (table_size >> 3) + 3
+  let nsym = ro.length()
+  let sym_table = FixedArray::make(table_size, 0)
+  let cumul = FixedArray::make(nsym + 1, 0)
+  let mut high_threshold = table_size - 1
+  let mut total = 0
+  for sym in 0..<nsym {
+    cumul[sym] = total
+    let c = ro[sym]
+    if c == -1 {
+      sym_table[high_threshold] = sym
+      high_threshold -= 1
+      total += 1
+    } else if c > 0 {
+      total += c
+    }
+  }
+  cumul[nsym] = total
+  let mut pos = 0
+  for sym in 0..<nsym {
+    let c = ro[sym]
+    if c <= 0 {
+      continue
+    }
+    for _ in 0..<c {
+      sym_table[pos] = sym
+      pos = (pos + step) & mask
+      while pos > high_threshold {
+        pos = (pos + step) & mask
+      }
+    }
+  }
+  let state_table = FixedArray::make(table_size, 0)
+  let cumul_tmp = FixedArray::makei(nsym + 1, fn(i) { cumul[i] })
+  for u in 0..<table_size {
+    let sym = sym_table[u]
+    let idx = cumul_tmp[sym]
+    cumul_tmp[sym] = idx + 1
+    state_table[idx] = table_size + u
+  }
+  let delta_nb_bits = FixedArray::make(nsym, 0)
+  let delta_find_state = FixedArray::make(nsym, 0)
+  total = 0
+  for sym in 0..<nsym {
+    let c = ro[sym]
+    if c == 0 {
+      delta_nb_bits[sym] = ((accuracy_log + 1) << 16) - (1 << accuracy_log)
+    } else if c == -1 || c == 1 {
+      delta_nb_bits[sym] = (accuracy_log << 16) - (1 << accuracy_log)
+      delta_find_state[sym] = total - 1
+      total += 1
+    } else {
+      let max_bits_out = accuracy_log -
+        high_bit_u32((c - 1).reinterpret_as_uint())
+      let min_state_plus = c << max_bits_out
+      delta_nb_bits[sym] = (max_bits_out << 16) - min_state_plus
+      delta_find_state[sym] = total - c
+      total += c
+    }
+  }
+  { accuracy_log, table_size, state_table, delta_nb_bits, delta_find_state, }
+}
+
+///|
+fn FseEncodeTable::init_state(self : FseEncodeTable, sym : Int32) -> Int32 {
+  let nb_bits_out = (self.delta_nb_bits[sym] + (1 << 15)) >> 16
+  let fake_state = (nb_bits_out << 16) - self.delta_nb_bits[sym]
+  self.state_table[(fake_state >> nb_bits_out) + self.delta_find_state[sym]]
+}
+
+///|
+fn fse_encode_sym(tbl : FseEncodeTable, state : Int32, sym : Int32) using (
+  bw : RevBitWriter,
+) -> Int32 {
+  let nb_bits_out = (state + tbl.delta_nb_bits[sym]) >> 16
+  rev_write_bits(state.reinterpret_as_uint(), nb_bits_out)
+  tbl.state_table[(state >> nb_bits_out) + tbl.delta_find_state[sym]]
+}
+
+///|
+/// Forward LSB-first bit writer for RFC 8878 §4.1.1 FSE normalized count headers.
+priv struct FwdBitWriter {
+  out : Array[Byte]
+  mut buf : UInt64
+  mut bits : Int32
+}
+
+///|
+fn FwdBitWriter::new(out : Array[Byte]) -> FwdBitWriter {
+  { out, buf: 0UL, bits: 0, }
+}
+
+///|
+fn fwd_write_bits(val : Int32, nbits : Int32) using (
+  bw : FwdBitWriter,
+) -> Unit {
+  if nbits <= 0 {
+    return
+  }
+  let mask = if nbits >= 32 { 0xFFFFFFFFUL } else { (1UL << nbits) - 1UL }
+  bw.buf = bw.buf | ((val.reinterpret_as_uint().to_uint64() & mask) << bw.bits)
+  bw.bits += nbits
+  while bw.bits >= 8 {
+    bw.out.push((bw.buf & 0xFFUL).to_byte())
+    bw.buf = bw.buf >> 8
+    bw.bits -= 8
+  }
+}
+
+///|
+fn FwdBitWriter::flush(self : FwdBitWriter) -> Unit {
+  if self.bits > 0 {
+    self.out.push((self.buf & 0xFFUL).to_byte())
+    self.buf = 0UL
+    self.bits = 0
+  }
+}
+
+///|
+fn build_fse_encode_table_arr(
+  counts : Array[Int32],
+  accuracy_log : Int32,
+) -> FseEncodeTable {
+  let ro = ReadOnlyArray::from_array(counts)
+  build_fse_encode_table(ro, accuracy_log)
+}
+
+///|
+fn normalize_fse_counts(
+  freqs : FixedArray[Int32],
+  total : Int32,
+  max_sym : Int32,
+  accuracy_log : Int32,
+) -> Array[Int32]? {
+  let table_size = 1 << accuracy_log
+  if total <= 0 || max_sym < 0 || accuracy_log < 5 || accuracy_log > 9 {
+    return None
+  }
+  let counts : Array[Int32] = Array::make(max_sym + 1, 0)
+  let low_prob_thresh = total / table_size
+  let mut distributed = 0
+  let mut largest_sym = 0
+  let mut largest_freq = 0
+  let mut non_zero = 0
+  for s in 0..<(max_sym + 1) {
+    let f = freqs[s]
+    if f <= 0 {
+      continue
+    }
+    non_zero += 1
+    if f > largest_freq {
+      largest_freq = f
+      largest_sym = s
+    }
+    if f <= low_prob_thresh {
+      counts[s] = -1
+      distributed += 1
+    } else {
+      let scaled = (f.to_int64() * table_size.to_int64() /
+        total.to_int64()).to_int()
+      if scaled <= 1 {
+        counts[s] = -1
+        distributed += 1
+      } else {
+        counts[s] = scaled
+        distributed += scaled
+      }
+    }
+  }
+  if non_zero == 0 {
+    return None
+  }
+  let diff = table_size - distributed
+  if diff > 0 {
+    if counts[largest_sym] == -1 {
+      counts[largest_sym] = 1 + diff
+    } else {
+      counts[largest_sym] += diff
+    }
+  } else if diff < 0 {
+    let mut need = -diff
+    while need > 0 {
+      let mut best_s = -1
+      let mut best_c = 1
+      for s in 0..<(max_sym + 1) {
+        if counts[s] > best_c {
+          best_c = counts[s]
+          best_s = s
+        }
+      }
+      if best_s < 0 {
+        return None
+      }
+      let take = if best_c - 1 < need { best_c - 1 } else { need }
+      counts[best_s] -= take
+      need -= take
+    }
+  }
+  let mut check_sum = 0
+  for s in 0..<(max_sym + 1) {
+    let c = counts[s]
+    check_sum += if c < 0 { -c } else { c }
+  }
+  if check_sum != table_size {
+    return None
+  }
+  Some(counts)
+}
+
+///|
+fn write_fse_n_count(
+  out : Array[Byte],
+  counts : Array[Int32],
+  max_sym : Int32,
+  accuracy_log : Int32,
+) -> Unit {
+  given bw : FwdBitWriter = FwdBitWriter::new(out)
+  fwd_write_bits(accuracy_log - 5, 4)
+  let mut remaining = (1 << accuracy_log) + 1
+  let mut threshold = 1 << accuracy_log
+  let mut nb_bits = accuracy_log + 1
+  let mut char_num = 0
+  let mut previous0 = false
+  while remaining > 1 && char_num <= max_sym {
+    if previous0 {
+      let mut z = 0
+      while char_num + z <= max_sym && counts[char_num + z] == 0 {
+        z += 1
+      }
+      char_num += z
+      while z >= 3 {
+        fwd_write_bits(3, 2)
+        z -= 3
+      }
+      fwd_write_bits(z, 2)
+      if char_num > max_sym {
+        break
+      }
+    }
+    let count = counts[char_num]
+    let count_raw = count + 1
+    let max_val = 2 * threshold - 1 - remaining
+    if count_raw < max_val {
+      fwd_write_bits(count_raw, nb_bits - 1)
+    } else if count_raw < threshold {
+      fwd_write_bits(count_raw, nb_bits)
+    } else {
+      fwd_write_bits(count_raw + max_val, nb_bits)
+    }
+    let abs_count = if count < 0 { -count } else { count }
+    remaining -= abs_count
+    char_num += 1
+    previous0 = count == 0
+    if remaining < threshold {
+      if remaining <= 1 {
+        break
+      }
+      nb_bits = high_bit_u32(remaining.reinterpret_as_uint()) + 1
+      threshold = 1 << (nb_bits - 1)
+    }
+  }
+  bw.flush()
+}

@@ -1,0 +1,588 @@
+///|
+const HUFF_MAX_BITS : Int32 = 11
+
+///|
+/// Canonical Zstd Huffman decoding table (max 11 bits -> 2048 entries).
+priv struct HuffDecodeTable {
+  max_bits : Int32
+  table_size : Int32
+  symbols : FixedArray[Byte]
+  nb_bits : FixedArray[Byte]
+}
+
+///|
+fn build_huff_decode_table(
+  weights : Array[Int32],
+) -> HuffDecodeTable raise @compress.CompressError {
+  let mut weight_sum = 0
+  for w in weights {
+    if w > 0 {
+      guard w <= HUFF_MAX_BITS else {
+        raise @compress.CompressError::invalid_stream(
+          "zstd: Huffman weight exceeds 11",
+        )
+      }
+      weight_sum += 1 << (w - 1)
+    }
+  }
+  guard weight_sum > 0 else {
+    raise @compress.CompressError::invalid_stream("zstd: empty Huffman weights")
+  }
+  let mut max_bits = 1
+  while 1 << max_bits <= weight_sum {
+    max_bits += 1
+  }
+  let left_over = (1 << max_bits) - weight_sum
+  guard left_over > 0 && (left_over & (left_over - 1)) == 0 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: invalid Huffman weight sum",
+    )
+  }
+  let last_weight = high_bit_u32(left_over.reinterpret_as_uint()) + 1
+  weights.push(last_weight)
+  guard max_bits <= HUFF_MAX_BITS else {
+    raise @compress.CompressError::invalid_stream("zstd: Huffman max_bits > 11")
+  }
+  let table_size = 1 << max_bits
+  let rank_count = FixedArray::make(HUFF_MAX_BITS + 2, 0)
+  for w in weights {
+    if w > 0 {
+      rank_count[w] += 1
+    }
+  }
+  let rank_start = FixedArray::make(HUFF_MAX_BITS + 2, 0)
+  let mut next = 0
+  for w in 1..<(max_bits + 1) {
+    let cnt = rank_count[w]
+    rank_start[w] = next
+    next += cnt << (w - 1)
+  }
+  guard next == table_size else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: Huffman table fill mismatch",
+    )
+  }
+  let symbols = FixedArray::make(table_size, b'\x00')
+  let nb_bits = FixedArray::make(table_size, b'\x00')
+  for sym in 0..<weights.length() {
+    let w = weights[sym]
+    if w == 0 {
+      continue
+    }
+    let len = (max_bits + 1 - w).to_byte()
+    let span = 1 << (w - 1)
+    let start = rank_start[w]
+    let sb = sym.to_byte()
+    for i in 0..<span {
+      symbols[start + i] = sb
+      nb_bits[start + i] = len
+    }
+    rank_start[w] = start + span
+  }
+  { max_bits, table_size, symbols, nb_bits, }
+}
+
+///|
+/// Reads an RFC 8878 §4.2.1 Huffman weights description header (both direct 4-bit
+/// and FSE-compressed modes).
+fn read_huff_table(data : BytesView) -> #(
+  table : HuffDecodeTable,
+  consumed : Int32,
+) raise @compress.CompressError {
+  guard data.length() > 0 else {
+    raise @compress.CompressError::truncated("zstd: empty Huffman header")
+  }
+  let header = data[0].to_int()
+  let weights : Array[Int32] = []
+  if header >= 128 {
+    let num_weights = header - 127
+    let num_bytes = (num_weights + 1) >> 1
+    guard 1 + num_bytes <= data.length() else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated direct Huffman weights",
+      )
+    }
+    for i in 0..<num_weights {
+      let b = data[1 + (i >> 1)].to_int()
+      let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0F }
+      weights.push(w)
+    }
+    #(table = build_huff_decode_table(weights), consumed = 1 + num_bytes)
+  } else {
+    let comp_size = header
+    guard 1 + comp_size <= data.length() && comp_size > 0 else {
+      raise @compress.CompressError::truncated(
+        "zstd: truncated FSE Huffman weights",
+      )
+    }
+    let payload = data[1:1 + comp_size]
+    let #(counts~, accuracy_log~, consumed = hdr_len) = read_fse_n_count(
+      payload,
+      12,
+      6,
+    )
+    let fse = build_fse_decode_table(counts, accuracy_log)
+    guard hdr_len < comp_size else {
+      raise @compress.CompressError::truncated(
+        "zstd: missing FSE Huffman weight stream",
+      )
+    }
+    given br : RevBitReader = RevBitReader::new(payload[hdr_len:])
+    let mut state1 = rev_read_bits(fse.accuracy_log).reinterpret_as_int()
+    let mut state2 = rev_read_bits(fse.accuracy_log).reinterpret_as_int()
+    while weights.length() < 255 {
+      let sym1 = fse.symbols[state1]
+      weights.push(sym1)
+      let nb1 = fse.nb_bits[state1]
+      if br.bits_remaining() < nb1 {
+        let sym2 = fse.symbols[state2]
+        weights.push(sym2)
+        break
+      }
+      state1 = fse.new_state_base[state1] +
+        rev_read_bits(nb1).reinterpret_as_int()
+      if br.bits_remaining() < 0 {
+        let sym2 = fse.symbols[state2]
+        weights.push(sym2)
+        break
+      }
+      let sym2 = fse.symbols[state2]
+      weights.push(sym2)
+      let nb2 = fse.nb_bits[state2]
+      if br.bits_remaining() < nb2 {
+        weights.push(fse.symbols[state1])
+        break
+      }
+      state2 = fse.new_state_base[state2] +
+        rev_read_bits(nb2).reinterpret_as_int()
+      if br.bits_remaining() < 0 {
+        weights.push(fse.symbols[state1])
+        break
+      }
+    }
+    #(table = build_huff_decode_table(weights), consumed = 1 + comp_size)
+  }
+}
+
+///|
+/// Decodes a single reverse Huffman literal stream of exactly `regen_size` bytes.
+fn huff_decode_1stream(
+  table : HuffDecodeTable,
+  stream : BytesView,
+  out : Array[Byte],
+  regen_size : Int32,
+) -> Unit raise @compress.CompressError {
+  given _br : RevBitReader = RevBitReader::new(stream)
+  let max_bits = table.max_bits
+  let mask = table.table_size - 1
+  let mut state = rev_read_bits(max_bits).reinterpret_as_int()
+  for _ in 0..<regen_size {
+    let idx = state & mask
+    let sym = table.symbols[idx]
+    let nb = table.nb_bits[idx].to_int()
+    out.push(sym)
+    let next_bits = rev_read_bits(nb).reinterpret_as_int()
+    state = ((state << nb) | next_bits) & mask
+  }
+}
+
+///|
+/// Decodes a 4-stream Huffman literals block (6-byte jump table + 4 streams).
+fn huff_decode_4streams(
+  table : HuffDecodeTable,
+  data : BytesView,
+  out : Array[Byte],
+  regen_size : Int32,
+) -> Unit raise @compress.CompressError {
+  guard data.length() >= 6 else {
+    raise @compress.CompressError::truncated(
+      "zstd: truncated 4-stream Huffman jump table",
+    )
+  }
+  let s1_len = data[0].to_int() | (data[1].to_int() << 8)
+  let s2_len = data[2].to_int() | (data[3].to_int() << 8)
+  let s3_len = data[4].to_int() | (data[5].to_int() << 8)
+  let p1 = 6
+  let p2 = p1 + s1_len
+  let p3 = p2 + s2_len
+  let p4 = p3 + s3_len
+  guard p4 < data.length() else {
+    raise @compress.CompressError::truncated(
+      "zstd: truncated 4-stream Huffman payload",
+    )
+  }
+  let chunk = (regen_size + 3) >> 2
+  let last_chunk = regen_size - chunk * 3
+  guard last_chunk >= 0 else {
+    raise @compress.CompressError::invalid_stream(
+      "zstd: invalid 4-stream regen_size",
+    )
+  }
+  huff_decode_1stream(table, data[p1:p2], out, chunk)
+  huff_decode_1stream(table, data[p2:p3], out, chunk)
+  huff_decode_1stream(table, data[p3:p4], out, chunk)
+  huff_decode_1stream(table, data[p4:], out, last_chunk)
+}
+
+///|
+priv struct HuffEncodeTable {
+  max_sym : Int32
+  weights : FixedArray[Int32]
+  code_len : FixedArray[Int32]
+  enc_code : FixedArray[UInt32]
+}
+
+///|
+fn HuffEncodeTable::covers_all(
+  self : HuffEncodeTable,
+  literals : Array[Byte],
+) -> Bool {
+  for b in literals {
+    if self.code_len[b.to_int()] == 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn build_huff_encode_table(literals : Array[Byte]) -> HuffEncodeTable? {
+  let n = literals.length()
+  if n < 32 {
+    return None
+  }
+  let freq = FixedArray::make(256, 0)
+  let mut max_sym = 0
+  let mut distinct = 0
+  for b in literals {
+    let s = b.to_int()
+    if freq[s] == 0 {
+      distinct += 1
+    }
+    freq[s] += 1
+    if s > max_sym {
+      max_sym = s
+    }
+  }
+  if distinct < 2 || max_sym < 1 || max_sym > 128 {
+    return None
+  }
+  let nodes_freq : Array[Int32] = []
+  let nodes_left : Array[Int32] = []
+  let nodes_right : Array[Int32] = []
+  let nodes_sym : Array[Int32] = []
+  let active : Array[Int32] = []
+  for s in 0..<(max_sym + 1) {
+    if freq[s] > 0 {
+      let id = nodes_freq.length()
+      nodes_freq.push(freq[s])
+      nodes_left.push(-1)
+      nodes_right.push(-1)
+      nodes_sym.push(s)
+      active.push(id)
+    }
+  }
+  while active.length() > 1 {
+    let mut i1 = 0
+    for i in 1..<active.length() {
+      if nodes_freq[active[i]] < nodes_freq[active[i1]] {
+        i1 = i
+      }
+    }
+    let id1 = active.remove(i1)
+    let mut i2 = 0
+    for i in 1..<active.length() {
+      if nodes_freq[active[i]] < nodes_freq[active[i2]] {
+        i2 = i
+      }
+    }
+    let id2 = active.remove(i2)
+    let pid = nodes_freq.length()
+    nodes_freq.push(nodes_freq[id1] + nodes_freq[id2])
+    nodes_left.push(id1)
+    nodes_right.push(id2)
+    nodes_sym.push(-1)
+    active.push(pid)
+  }
+  let code_len = FixedArray::make(256, 0)
+  let stack_id : Array[Int32] = [active[0]]
+  let stack_depth : Array[Int32] = [0]
+  while stack_id.length() > 0 {
+    let id = stack_id.unsafe_pop()
+    let d = stack_depth.unsafe_pop()
+    let sym = nodes_sym[id]
+    if sym >= 0 {
+      code_len[sym] = if d == 0 { 1 } else { d }
+    } else {
+      stack_id.push(nodes_left[id])
+      stack_depth.push(d + 1)
+      stack_id.push(nodes_right[id])
+      stack_depth.push(d + 1)
+    }
+  }
+  let mut max_bits = 0
+  for s in 0..<(max_sym + 1) {
+    if code_len[s] > HUFF_MAX_BITS {
+      code_len[s] = HUFF_MAX_BITS
+    }
+    if code_len[s] > max_bits {
+      max_bits = code_len[s]
+    }
+  }
+  let max_kraft = 1 << max_bits
+  let mut kraft = 0
+  for s in 0..<(max_sym + 1) {
+    if code_len[s] > 0 {
+      kraft += 1 << (max_bits - code_len[s])
+    }
+  }
+  while kraft > max_kraft {
+    let mut best_s = -1
+    let mut best_l = 0
+    for s in 0..<(max_sym + 1) {
+      let l = code_len[s]
+      if l > 0 && l < max_bits && l > best_l {
+        best_l = l
+        best_s = s
+      }
+    }
+    if best_s < 0 {
+      return None
+    }
+    kraft -= 1 << (max_bits - best_l - 1)
+    code_len[best_s] = best_l + 1
+  }
+  while kraft < max_kraft {
+    let mut best_s = -1
+    let mut best_l = 100
+    for s in 0..<(max_sym + 1) {
+      let l = code_len[s]
+      if l > 1 && 1 << (max_bits - l) <= max_kraft - kraft && l < best_l {
+        best_l = l
+        best_s = s
+      }
+    }
+    if best_s < 0 {
+      return None
+    }
+    kraft += 1 << (max_bits - best_l)
+    code_len[best_s] = best_l - 1
+  }
+  let weights = FixedArray::make(256, 0)
+  let rank_count = FixedArray::make(HUFF_MAX_BITS + 2, 0)
+  for s in 0..<(max_sym + 1) {
+    if code_len[s] > 0 {
+      let w = max_bits + 1 - code_len[s]
+      weights[s] = w
+      rank_count[w] += 1
+    }
+  }
+  let rank_start = FixedArray::make(HUFF_MAX_BITS + 2, 0)
+  let mut next = 0
+  for w in 1..<(max_bits + 1) {
+    let cnt = rank_count[w]
+    rank_start[w] = next
+    next += cnt << (w - 1)
+  }
+  let enc_code = FixedArray::make(256, 0U)
+  for s in 0..<(max_sym + 1) {
+    let w = weights[s]
+    if w > 0 {
+      let start = rank_start[w]
+      enc_code[s] = (start >> (w - 1)).reinterpret_as_uint()
+      rank_start[w] = start + (1 << (w - 1))
+    }
+  }
+  Some({ max_sym, weights, code_len, enc_code, })
+}
+
+///|
+fn huff_encode_slice_1stream(
+  tbl : HuffEncodeTable,
+  literals : Array[Byte],
+  start : Int32,
+  end : Int32,
+) -> Bytes {
+  given bw : RevBitWriter = RevBitWriter::new()
+  let mut i = end - 1
+  while i >= start {
+    let s = literals[i].to_int()
+    rev_write_bits(tbl.enc_code[s], tbl.code_len[s])
+    i -= 1
+  }
+  bw.finish()
+}
+
+///|
+fn huff_encode_payload(
+  tbl : HuffEncodeTable,
+  literals : Array[Byte],
+  use_4streams : Bool,
+) -> Bytes {
+  let n = literals.length()
+  if !use_4streams {
+    huff_encode_slice_1stream(tbl, literals, 0, n)
+  } else {
+    let chunk = (n + 3) >> 2
+    let p1 = chunk
+    let p2 = chunk * 2
+    let p3 = chunk * 3
+    let s1 = huff_encode_slice_1stream(tbl, literals, 0, p1)
+    let s2 = huff_encode_slice_1stream(tbl, literals, p1, p2)
+    let s3 = huff_encode_slice_1stream(tbl, literals, p2, p3)
+    let s4 = huff_encode_slice_1stream(tbl, literals, p3, n)
+    let out : Array[Byte] = []
+    zstd_push_le_u16(out, s1.length())
+    zstd_push_le_u16(out, s2.length())
+    zstd_push_le_u16(out, s3.length())
+    for b in s1 {
+      out.push(b)
+    }
+    for b in s2 {
+      out.push(b)
+    }
+    for b in s3 {
+      out.push(b)
+    }
+    for b in s4 {
+      out.push(b)
+    }
+    Bytes::from_array(out)
+  }
+}
+
+///|
+fn write_huff_direct_weights(out : Array[Byte], tbl : HuffEncodeTable) -> Unit {
+  let num_w = tbl.max_sym
+  let w_bytes = (num_w + 1) >> 1
+  out.push((127 + num_w).to_byte())
+  for bi in 0..<w_bytes {
+    let hi = tbl.weights[bi * 2]
+    let lo = if bi * 2 + 1 < num_w { tbl.weights[bi * 2 + 1] } else { 0 }
+    out.push(((hi << 4) | lo).to_byte())
+  }
+}
+
+///|
+fn write_huff_lit_header(
+  out : Array[Byte],
+  lit_type : Int32,
+  single_stream : Bool,
+  regen_size : Int32,
+  comp_size : Int32,
+) -> Unit {
+  if single_stream && regen_size <= 1023 && comp_size <= 1023 {
+    let v = lit_type | (0 << 2) | (regen_size << 4) | (comp_size << 14)
+    zstd_push_le_u24(out, v)
+  } else if regen_size <= 1023 && comp_size <= 1023 {
+    let v = lit_type | (1 << 2) | (regen_size << 4) | (comp_size << 14)
+    zstd_push_le_u24(out, v)
+  } else if regen_size <= 16383 && comp_size <= 16383 {
+    let v : UInt32 = lit_type.reinterpret_as_uint() | (2U << 2) |
+      (regen_size.reinterpret_as_uint() << 4) |
+      (comp_size.reinterpret_as_uint() << 18)
+    zstd_push_le_u32(out, v)
+  } else {
+    let v : UInt32 = lit_type.reinterpret_as_uint() | (3U << 2) |
+      (regen_size.reinterpret_as_uint() << 4) |
+      ((comp_size & 0x3FF).reinterpret_as_uint() << 22)
+    zstd_push_le_u32(out, v)
+    out.push(((comp_size >> 10) & 0xFF).to_byte())
+  }
+}
+
+///|
+fn encode_literals_section(
+  out : Array[Byte],
+  literals : Array[Byte],
+  prev_huff : HuffEncodeTable?,
+) -> HuffEncodeTable? {
+  let lit_len = literals.length()
+  let mut lit_uniform = lit_len > 4
+  if lit_uniform {
+    let b0 = literals[0]
+    for i in 1..<lit_len {
+      if literals[i] != b0 {
+        lit_uniform = false
+        break
+      }
+    }
+  }
+  if lit_uniform {
+    if lit_len < 32 {
+      out.push((1 | (lit_len << 3)).to_byte())
+    } else if lit_len < 4096 {
+      out.push((1 | (1 << 2) | ((lit_len & 0x0F) << 4)).to_byte())
+      out.push((lit_len >> 4).to_byte())
+    } else {
+      out.push((1 | (3 << 2) | ((lit_len & 0x0F) << 4)).to_byte())
+      out.push(((lit_len >> 4) & 0xFF).to_byte())
+      out.push(((lit_len >> 12) & 0xFF).to_byte())
+    }
+    out.push(literals[0])
+    return prev_huff
+  }
+
+  let use_4 = lit_len >= 256
+  let mut best_bytes : Array[Byte]? = None
+  let mut best_len = lit_len
+  let mut next_huff = prev_huff
+
+  if prev_huff is Some(pt) && lit_len >= 32 && pt.covers_all(literals) {
+    let payload = huff_encode_payload(pt, literals, use_4)
+    let cand : Array[Byte] = []
+    write_huff_lit_header(cand, 3, !use_4, lit_len, payload.length())
+    for b in payload {
+      cand.push(b)
+    }
+    if cand.length() < best_len {
+      best_len = cand.length()
+      best_bytes = Some(cand)
+      next_huff = Some(pt)
+    }
+  }
+
+  if build_huff_encode_table(literals) is Some(nt) {
+    let payload = huff_encode_payload(nt, literals, use_4)
+    let w_hdr : Array[Byte] = []
+    write_huff_direct_weights(w_hdr, nt)
+    let comp_size = w_hdr.length() + payload.length()
+    let cand : Array[Byte] = []
+    write_huff_lit_header(cand, 2, !use_4, lit_len, comp_size)
+    for b in w_hdr {
+      cand.push(b)
+    }
+    for b in payload {
+      cand.push(b)
+    }
+    if cand.length() < best_len {
+      best_bytes = Some(cand)
+      next_huff = Some(nt)
+    }
+  }
+
+  match best_bytes {
+    Some(buf) => {
+      for b in buf {
+        out.push(b)
+      }
+      next_huff
+    }
+    None => {
+      if lit_len < 32 {
+        out.push((0 | (lit_len << 3)).to_byte())
+      } else if lit_len < 4096 {
+        out.push((0 | (1 << 2) | ((lit_len & 0x0F) << 4)).to_byte())
+        out.push((lit_len >> 4).to_byte())
+      } else {
+        out.push((0 | (3 << 2) | ((lit_len & 0x0F) << 4)).to_byte())
+        out.push(((lit_len >> 4) & 0xFF).to_byte())
+        out.push(((lit_len >> 12) & 0xFF).to_byte())
+      }
+      for b in literals {
+        out.push(b)
+      }
+      prev_huff
+    }
+  }
+}

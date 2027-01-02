@@ -1,0 +1,6 @@
+import {
+  "graft-contrib/compress",
+  "graft-contrib/compress/checksum",
+}
+
+pkgtype(kind: "library")

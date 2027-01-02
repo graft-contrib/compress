@@ -1,0 +1,68 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress/lz4"
+
+import {
+  "graft-contrib/compress",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const LZ4HC_DEFAULT_LEVEL : Int32 = 9
+
+pub const LZ4HC_MAX_LEVEL : Int32 = 12
+
+pub const LZ4HC_MIN_LEVEL : Int32 = 3
+
+pub const LZ4HC_OPT_MIN_LEVEL : Int32 = 10
+
+pub const LZ4_FRAME_MAGIC : UInt32 = 0x184D2204
+
+pub const LZ4_MAX_INPUT_SIZE : Int32 = 0x7E00_0000
+
+pub fn compress(BytesView, options? : FrameOptions, level? : Int32) -> Bytes
+
+pub fn compress_block(BytesView, level? : Int32, dict? : BytesView) -> Bytes
+
+pub fn compress_bound(Int32) -> Int32
+
+pub fn decompress(BytesView, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn decompress_block(BytesView, uncompressed_size~ : Int32, max_output_bytes? : Int32, dict? : BytesView) -> Bytes raise @compress.CompressError
+
+pub fn write_frame_header(Array[Byte], FrameOptions, Int32) -> Unit
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum BlockMaxSize {
+  Max64KB
+  Max256KB
+  Max1MB
+  Max4MB
+}
+pub fn BlockMaxSize::bytes(Self) -> Int32
+
+type FrameDecoder
+pub fn FrameDecoder::finish(Self) -> Unit raise @compress.CompressError
+pub fn FrameDecoder::new(max_output_bytes? : Int32) -> Self
+pub fn FrameDecoder::push(Self, BytesView) -> Bytes raise @compress.CompressError
+
+type FrameEncoder
+pub fn FrameEncoder::finish(Self) -> Bytes
+pub fn FrameEncoder::new(options? : FrameOptions, level? : Int32) -> Self
+pub fn FrameEncoder::write(Self, BytesView) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) struct FrameOptions {
+  block_max_size : BlockMaxSize
+  block_independent : Bool
+  block_checksum : Bool
+  content_checksum : Bool
+  content_size : Bool
+}
+pub fn FrameOptions::default() -> Self
+
+// Type aliases
+
+// Traits

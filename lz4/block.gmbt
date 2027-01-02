@@ -1,0 +1,443 @@
+///|
+const LZ4_MIN_MATCH : Int32 = 4
+
+///|
+const LZ4_MFLIMIT : Int32 = 12
+
+///|
+const LZ4_LAST_LITERALS : Int32 = 5
+
+///|
+const LZ4_MAX_DISTANCE : Int32 = 65535
+
+///|
+const LZ4_HASH_LOG : Int32 = 14
+
+///|
+const LZ4_HASH_SIZE : Int32 = 1 << 14
+
+///|
+const LZ4_HASH_MULT : UInt32 = 2654435761U
+
+///|
+/// Minimum compression level that enables LZ4-HC hash-chain encoding.
+pub const LZ4HC_MIN_LEVEL : Int32 = 3
+
+///|
+/// Default high-compression level for LZ4-HC.
+pub const LZ4HC_DEFAULT_LEVEL : Int32 = 9
+
+///|
+/// Minimum compression level that enables LZ4-HC optimal DP parsing.
+pub const LZ4HC_OPT_MIN_LEVEL : Int32 = 10
+
+///|
+/// Maximum supported LZ4 block input size matching liblz4 `LZ4_MAX_INPUT_SIZE`.
+pub const LZ4_MAX_INPUT_SIZE : Int32 = 0x7E00_0000
+
+///|
+/// Maximum supported LZ4-HC compression level.
+pub const LZ4HC_MAX_LEVEL : Int32 = 12
+
+///|
+const Lz4LeIo = @cgen.le_io! {
+  read_u32: lz4_read_le_u32_view, BytesView;
+  read_u32: lz4_read_le_u32_arr, Array[Byte];
+  read_u64: read_le_u64_arr, Array[Byte], lz4_read_le_u32_arr;
+  read_u32: read_le_u32_f, BytesView;
+  read_u64: read_le_u64_f, BytesView, read_le_u32_f;
+  push_u32: push_le_u32;
+  push_u64: push_le_u64, push_le_u32;
+}
+
+///|
+/// Returns the worst-case compressed size in bytes for an LZ4 block of
+/// `input_size` bytes (matching `LZ4_compressBound`). Returns `0` if
+/// `input_size` is negative or exceeds `LZ4_MAX_INPUT_SIZE`.
+pub fn compress_bound(input_size : Int32) -> Int32 {
+  if input_size < 0 || input_size > LZ4_MAX_INPUT_SIZE {
+    0
+  } else {
+    input_size + input_size / 255 + 16
+  }
+}
+
+///|
+fn lz4_hash4(v : UInt32) -> Int32 {
+  ((v * LZ4_HASH_MULT) >> (32 - LZ4_HASH_LOG)).reinterpret_as_int()
+}
+
+///|
+fn lz4_write_len(rem_in : Int32) using (out : Array[Byte]) -> Unit {
+  let mut rem = rem_in
+  while rem >= 255 {
+    out.push(b'\xFF')
+    rem -= 255
+  }
+  out.push(rem.to_byte())
+}
+
+///|
+fn lz4_emit_literals_only(src : BytesView, anchor : Int32, len : Int32) using (
+  out : Array[Byte],
+) -> Unit {
+  if len < 15 {
+    out.push((len << 4).to_byte())
+  } else {
+    out.push(b'\xF0')
+    lz4_write_len(len - 15)
+  }
+  for i in 0..<len {
+    out.push(src[anchor + i])
+  }
+}
+
+///|
+fn lz4_emit_sequence(
+  buf : BytesView,
+  anchor : Int32,
+  lit_len : Int32,
+  offset : Int32,
+  match_len : Int32,
+) using (out : Array[Byte]) -> Unit {
+  let match_len_code = match_len - LZ4_MIN_MATCH
+  let lit_tok = if lit_len < 15 { lit_len } else { 15 }
+  let mat_tok = if match_len_code < 15 { match_len_code } else { 15 }
+  out.push(((lit_tok << 4) | mat_tok).to_byte())
+  if lit_len >= 15 {
+    lz4_write_len(lit_len - 15)
+  }
+  for i in 0..<lit_len {
+    out.push(buf[anchor + i])
+  }
+  out.push((offset & 0xFF).to_byte())
+  out.push(((offset >> 8) & 0xFF).to_byte())
+  if match_len_code >= 15 {
+    lz4_write_len(match_len_code - 15)
+  }
+}
+
+///|
+fn compress_block_with_dict(dict : BytesView, src : BytesView) -> Bytes {
+  let src_len = src.length()
+  given out : Array[Byte] = []
+  if src_len == 0 {
+    return b""
+  }
+  if src_len < LZ4_MFLIMIT {
+    lz4_emit_literals_only(src, 0, src_len)
+    return Bytes::from_array(out)
+  }
+  let raw_dict_len = dict.length()
+  let max_dict : Int32 = if LZ4_MAX_DISTANCE < 2147483647 - src_len {
+    LZ4_MAX_DISTANCE
+  } else {
+    2147483647 - src_len
+  }
+  let dict_len : Int32 = if raw_dict_len > max_dict {
+    max_dict
+  } else {
+    raw_dict_len
+  }
+  let dict_start = raw_dict_len - dict_len
+  if dict_len == 0 {
+    let table = FixedArray::make(LZ4_HASH_SIZE, -1)
+    let limit = src_len - LZ4_MFLIMIT
+    let match_limit = src_len - LZ4_LAST_LITERALS
+    let mut ip = 0
+    let mut anchor = 0
+    let mut forward_ip = ip + 1
+    while true {
+      let mut match_pos = -1
+      let mut step = 1
+      let mut search_match_nb = 1 << 6
+      while true {
+        ip = forward_ip
+        forward_ip += step
+        step = search_match_nb >> 6
+        search_match_nb += 1
+        if ip > limit {
+          lz4_emit_literals_only(src, anchor, src_len - anchor)
+          return Bytes::from_array(out)
+        }
+        let val = lz4_read_le_u32_view(src, ip)
+        let h = lz4_hash4(val)
+        let cand = table[h]
+        table[h] = ip
+        if cand >= 0 &&
+          ip - cand <= LZ4_MAX_DISTANCE &&
+          lz4_read_le_u32_view(src, cand) == val {
+          match_pos = cand
+          break
+        }
+      }
+      while ip > anchor && match_pos > 0 && src[ip - 1] == src[match_pos - 1] {
+        ip -= 1
+        match_pos -= 1
+      }
+      let lit_len = ip - anchor
+      let offset = ip - match_pos
+      let mut m_end = ip + LZ4_MIN_MATCH
+      let mut r_end = match_pos + LZ4_MIN_MATCH
+      while m_end < match_limit && src[m_end] == src[r_end] {
+        m_end += 1
+        r_end += 1
+      }
+      lz4_emit_sequence(src, anchor, lit_len, offset, m_end - ip)
+      ip = m_end
+      anchor = ip
+      if ip > limit {
+        lz4_emit_literals_only(src, anchor, src_len - anchor)
+        return Bytes::from_array(out)
+      }
+      table[lz4_hash4(lz4_read_le_u32_view(src, ip - 2))] = ip - 2
+      forward_ip = ip
+    }
+    return Bytes::from_array(out)
+  }
+
+  let total = dict_len + src_len
+  let buf : Array[Byte] = Array::make(total, b'\x00')
+  for i in 0..<dict_len {
+    buf[i] = dict[dict_start + i]
+  }
+  for i in 0..<src_len {
+    buf[dict_len + i] = src[i]
+  }
+  let table = FixedArray::make(LZ4_HASH_SIZE, -1)
+  let mut d = 0
+  while d + 4 <= dict_len {
+    table[lz4_hash4(lz4_read_le_u32_arr(buf, d))] = d
+    d += 1
+  }
+  let limit = total - LZ4_MFLIMIT
+  let match_limit = total - LZ4_LAST_LITERALS
+  let mut ip = dict_len
+  let mut anchor = dict_len
+  while ip <= limit {
+    let val = lz4_read_le_u32_arr(buf, ip)
+    let h = lz4_hash4(val)
+    let cand = table[h]
+    table[h] = ip
+    if cand >= 0 &&
+      ip - cand <= LZ4_MAX_DISTANCE &&
+      lz4_read_le_u32_arr(buf, cand) == val {
+      let mut mpos = cand
+      while ip > anchor && mpos > 0 && buf[ip - 1] == buf[mpos - 1] {
+        ip -= 1
+        mpos -= 1
+      }
+      let lit_len = ip - anchor
+      let offset = ip - mpos
+      let mut m_end = ip + LZ4_MIN_MATCH
+      let mut r_end = mpos + LZ4_MIN_MATCH
+      while m_end < match_limit && buf[m_end] == buf[r_end] {
+        m_end += 1
+        r_end += 1
+      }
+      let match_len_code = m_end - ip - LZ4_MIN_MATCH
+      let lit_tok = if lit_len < 15 { lit_len } else { 15 }
+      let mat_tok = if match_len_code < 15 { match_len_code } else { 15 }
+      out.push(((lit_tok << 4) | mat_tok).to_byte())
+      if lit_len >= 15 {
+        lz4_write_len(lit_len - 15)
+      }
+      for i in 0..<lit_len {
+        out.push(buf[anchor + i])
+      }
+      out.push((offset & 0xFF).to_byte())
+      out.push(((offset >> 8) & 0xFF).to_byte())
+      if match_len_code >= 15 {
+        lz4_write_len(match_len_code - 15)
+      }
+      ip = m_end
+      anchor = ip
+      if ip <= limit {
+        table[lz4_hash4(lz4_read_le_u32_arr(buf, ip - 2))] = ip - 2
+      }
+    } else {
+      ip += 1
+    }
+  }
+  lz4_emit_literals_only(src, anchor - dict_len, total - anchor)
+  Bytes::from_array(out)
+}
+
+///|
+fn compress_block_level(
+  dict : BytesView,
+  src : BytesView,
+  level : Int32,
+) -> Bytes {
+  if level >= LZ4HC_MIN_LEVEL {
+    compress_block_hc_with_dict(dict, src, level)
+  } else {
+    compress_block_with_dict(dict, src)
+  }
+}
+
+///|
+/// Compresses `src` using the standard LZ4 block format.
+/// Levels `< 3` use fast single-slot hashing; levels `3..=9` use LZ4-HC
+/// hash-chain lazy matching; levels `10..=12` use exact-byte-cost optimal DP.
+/// Optional `dict` provides up to 64 KiB of preceding history bytes.
+pub fn compress_block(
+  src : BytesView,
+  level~ : Int32 = 0,
+  dict~ : BytesView = b"" [:],
+) -> Bytes {
+  compress_block_level(dict, src, level)
+}
+
+///|
+fn decompress_block_into(
+  src : BytesView,
+  out : Array[Byte],
+  dict_base_len : Int32,
+  max_output_bytes : Int32,
+) -> Unit raise @compress.CompressError {
+  let src_len = src.length()
+  let mut sp = 0
+  let start_len = out.length()
+  while sp < src_len {
+    let token = src[sp].to_int()
+    sp += 1
+    let mut lit_len = token >> 4
+    if lit_len == 15 {
+      while true {
+        guard sp < src_len else {
+          raise @compress.CompressError::truncated(
+            "lz4: truncated literal length",
+          )
+        }
+        let ext = src[sp].to_int()
+        sp += 1
+        guard lit_len <= 2147483647 - ext else {
+          raise @compress.CompressError::invalid_stream(
+            "lz4: literal length overflow",
+          )
+        }
+        lit_len += ext
+        if ext != 255 {
+          break
+        }
+      }
+    }
+    guard lit_len >= 0 && lit_len <= src_len - sp else {
+      raise @compress.CompressError::truncated("lz4: truncated literals")
+    }
+    let cur_produced = out.length() - start_len
+    guard lit_len <= max_output_bytes - cur_produced else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=max_output_bytes,
+        observed=max_output_bytes,
+      )
+    }
+    for i in 0..<lit_len {
+      out.push(src[sp + i])
+    }
+    sp += lit_len
+    if sp == src_len {
+      guard (token & 0x0F) == 0 else {
+        raise @compress.CompressError::truncated(
+          "lz4: truncated match in final sequence",
+        )
+      }
+      break
+    }
+    guard sp + 2 <= src_len else {
+      raise @compress.CompressError::truncated("lz4: truncated match offset")
+    }
+    let offset = src[sp].to_int() | (src[sp + 1].to_int() << 8)
+    sp += 2
+    guard offset > 0 && offset <= out.length() - dict_base_len else {
+      raise @compress.CompressError::invalid_stream(
+        "lz4: invalid match offset \{offset}",
+      )
+    }
+    let mut match_len : Int32 = (token & 0x0F) + LZ4_MIN_MATCH
+    if (token & 0x0F) == 15 {
+      while true {
+        guard sp < src_len else {
+          raise @compress.CompressError::truncated(
+            "lz4: truncated match length",
+          )
+        }
+        let ext = src[sp].to_int()
+        sp += 1
+        guard match_len <= 2147483647 - ext else {
+          raise @compress.CompressError::invalid_stream(
+            "lz4: match length overflow",
+          )
+        }
+        match_len += ext
+        if ext != 255 {
+          break
+        }
+      }
+    }
+    let cur_produced2 = out.length() - start_len
+    guard match_len <= max_output_bytes - cur_produced2 else {
+      raise @compress.CompressError::output_limit_exceeded(
+        limit=max_output_bytes,
+        observed=max_output_bytes,
+      )
+    }
+    for _ in 0..<match_len {
+      let idx = out.length() - offset
+      out.push(out[idx])
+    }
+    guard sp < src_len else {
+      raise @compress.CompressError::truncated(
+        "lz4: missing trailing literals after match",
+      )
+    }
+  }
+}
+
+///|
+/// Decompresses a raw LZ4 block bounded by `uncompressed_size` and `max_output_bytes`.
+/// Optional `dict` supplies up to 64 KiB of preceding dictionary bytes for match back-references.
+pub fn decompress_block(
+  src : BytesView,
+  uncompressed_size~ : Int32,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+  dict~ : BytesView = b"" [:],
+) -> Bytes raise @compress.CompressError {
+  guard uncompressed_size >= 0 && max_output_bytes >= 0 else {
+    raise @compress.CompressError::invalid_argument("lz4: negative size limit")
+  }
+  guard uncompressed_size <= max_output_bytes else {
+    raise @compress.CompressError::output_limit_exceeded(
+      limit=max_output_bytes,
+      observed=uncompressed_size,
+    )
+  }
+  if uncompressed_size == 0 {
+    guard src.length() == 0 else {
+      raise @compress.CompressError::invalid_stream(
+        "lz4: non-empty block for zero expected size",
+      )
+    }
+    return b""
+  }
+  let raw_dict_len = dict.length()
+  if raw_dict_len == 0 {
+    let out : Array[Byte] = []
+    decompress_block_into(src, out, 0, uncompressed_size)
+    return Bytes::from_array(out)
+  }
+  let dict_len = if raw_dict_len > LZ4_MAX_DISTANCE {
+    LZ4_MAX_DISTANCE
+  } else {
+    raw_dict_len
+  }
+  let dict_start = raw_dict_len - dict_len
+  let out : Array[Byte] = Array::make(dict_len, b'\x00')
+  for i in 0..<dict_len {
+    out[i] = dict[dict_start + i]
+  }
+  decompress_block_into(src, out, 0, uncompressed_size)
+  let produced = out.length() - dict_len
+  Bytes::makei(produced, fn(i) { out[dict_len + i] })
+}

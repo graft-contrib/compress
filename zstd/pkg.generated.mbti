@@ -1,0 +1,30 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress/zstd"
+
+import {
+  "graft-contrib/compress",
+}
+
+// Values
+pub const ZSTD_FRAME_MAGIC : UInt32 = 0xFD2FB528
+
+pub fn compress(BytesView, level? : Int32, content_checksum? : Bool, dictionary? : BytesView) -> Bytes
+
+pub fn decompress(BytesView, max_output_bytes? : Int32, max_window_bytes? : Int32, dictionary? : BytesView) -> Bytes raise @compress.CompressError
+
+// Errors
+
+// Types and methods
+type StreamDecoder
+pub fn StreamDecoder::finish(Self) -> Unit raise @compress.CompressError
+pub fn StreamDecoder::new(max_output_bytes? : Int32, max_window_bytes? : Int32, dictionary? : BytesView) -> Self raise @compress.CompressError
+pub fn StreamDecoder::push(Self, BytesView) -> Bytes raise @compress.CompressError
+
+type StreamEncoder
+pub fn StreamEncoder::finish(Self) -> Bytes
+pub fn StreamEncoder::new(level? : Int32, content_checksum? : Bool, dictionary? : BytesView) -> Self
+pub fn StreamEncoder::write(Self, BytesView) -> Unit
+
+// Type aliases
+
+// Traits

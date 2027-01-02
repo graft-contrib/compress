@@ -1,0 +1,1314 @@
+///|
+const ZSTD_CHAIN_MASK : Int32 = 131071
+
+///|
+const ZSTD_MAX_WINDOW_BYTES : Int32 = 1 << 21
+
+///|
+priv struct ZstdSeq {
+  ll : Int32
+  of_val : Int32
+  ml : Int32
+}
+
+///|
+priv struct MatchParams {
+  max_chain : Int32
+  lazy_match : Bool
+  good_match : Int32
+  fast_skip : Bool
+  optimal : Bool
+  opt_chunk : Int32
+  fse_bonus_log : Int32
+}
+
+///|
+fn match_params_for_level(level : Int32) -> MatchParams {
+  if level <= 1 {
+    {
+      max_chain: 1,
+      lazy_match: false,
+      good_match: 32,
+      fast_skip: true,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level == 2 {
+    {
+      max_chain: 4,
+      lazy_match: false,
+      good_match: 48,
+      fast_skip: false,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level == 3 {
+    {
+      max_chain: 16,
+      lazy_match: false,
+      good_match: 64,
+      fast_skip: false,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level <= 5 {
+    {
+      max_chain: 32,
+      lazy_match: true,
+      good_match: 96,
+      fast_skip: false,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level <= 8 {
+    {
+      max_chain: 64,
+      lazy_match: true,
+      good_match: 128,
+      fast_skip: false,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level == 9 {
+    {
+      max_chain: 128,
+      lazy_match: true,
+      good_match: 256,
+      fast_skip: false,
+      optimal: false,
+      opt_chunk: 0,
+      fse_bonus_log: 0,
+    }
+  } else if level <= 14 {
+    {
+      max_chain: 256,
+      lazy_match: true,
+      good_match: 256,
+      fast_skip: false,
+      optimal: true,
+      opt_chunk: 2048,
+      fse_bonus_log: 1,
+    }
+  } else {
+    {
+      max_chain: 512,
+      lazy_match: true,
+      good_match: 512,
+      fast_skip: false,
+      optimal: true,
+      opt_chunk: 4096,
+      fse_bonus_log: 1,
+    }
+  }
+}
+
+///|
+/// Worker-local copies of RFC 8878 encoding tables (derived from compile-time
+/// `@cgen.zstd_tables!`, zero module-level heap globals).
+priv struct ZstdEncTables {
+  ll_base : FixedArray[Int32]
+  ll_extra : FixedArray[Int32]
+  ml_base : FixedArray[Int32]
+  ml_extra : FixedArray[Int32]
+  ll_enc : FseEncodeTable
+  ml_enc : FseEncodeTable
+  of_enc : FseEncodeTable
+}
+
+///|
+fn make_zstd_enc_tables() -> ZstdEncTables {
+  {
+    ll_base: zstd_ll_base_table(),
+    ll_extra: zstd_ll_extra_table(),
+    ml_base: zstd_ml_base_table(),
+    ml_extra: zstd_ml_extra_table(),
+    ll_enc: build_fse_encode_table(zstd_predef_ll_counts(), 6),
+    ml_enc: build_fse_encode_table(zstd_predef_ml_counts(), 6),
+    of_enc: build_fse_encode_table(zstd_predef_of_counts(), 5),
+  }
+}
+
+///|
+fn ll_to_code(ll : Int32, ll_base : FixedArray[Int32]) -> Int32 {
+  if ll < 16 {
+    return ll
+  }
+  let mut code = 16
+  while code < 35 && ll >= ll_base[code + 1] {
+    code += 1
+  }
+  code
+}
+
+///|
+fn ml_to_code(ml : Int32, ml_base : FixedArray[Int32]) -> Int32 {
+  let d = ml - 3
+  if d < 32 {
+    return d
+  }
+  let mut code = 32
+  while code < 52 && ml >= ml_base[code + 1] {
+    code += 1
+  }
+  code
+}
+
+///|
+fn of_to_code(of_val : Int32) -> Int32 {
+  high_bit_u32(of_val.reinterpret_as_uint())
+}
+
+///|
+fn zstd_write_block_header(
+  out : Array[Byte],
+  last : Bool,
+  blk_type : Int32,
+  blk_size : Int32,
+) -> Unit {
+  let h = (if last { 1 } else { 0 }) | (blk_type << 1) | (blk_size << 3)
+  zstd_push_le_u24(out, h)
+}
+
+///|
+fn is_uniform_block(blk : BytesView) -> Bool {
+  let n = blk.length()
+  if n == 0 {
+    return false
+  }
+  let b0 = blk[0]
+  for i in 1..<n {
+    if blk[i] != b0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn zstd_hash4(data : BytesView, pos : Int32) -> Int32 {
+  let v = zstd_read_le_u32(data, pos)
+  ((v * 2654435761U) >> 16).reinterpret_as_int()
+}
+
+///|
+fn choose_seq_encoder(
+  codes : Array[Int32],
+  max_sym : Int32,
+  predef : FseEncodeTable,
+  target_log : Int32,
+) -> #(mode : Int32, table : FseEncodeTable?, hdr : Array[Byte]) {
+  let n = codes.length()
+  if n == 0 {
+    return #(mode = 0, table = Some(predef), hdr = [])
+  }
+  let first = codes[0]
+  let mut all_same = true
+  let freqs = FixedArray::make(max_sym + 1, 0)
+  let mut used_max = 0
+  for c in codes {
+    if c != first {
+      all_same = false
+    }
+    freqs[c] += 1
+    if c > used_max {
+      used_max = c
+    }
+  }
+  if all_same {
+    return #(mode = 1, table = None, hdr = [first.to_byte()])
+  }
+  if n >= 64 {
+    if normalize_fse_counts(freqs, n, used_max, target_log) is Some(counts) {
+      let hdr : Array[Byte] = []
+      write_fse_n_count(hdr, counts, used_max, target_log)
+      let custom_tbl = build_fse_encode_table_arr(counts, target_log)
+      return #(mode = 2, table = Some(custom_tbl), hdr~)
+    }
+  }
+  #(mode = 0, table = Some(predef), hdr = [])
+}
+
+///|
+fn encode_sequences_bytes(
+  seqs : Array[ZstdSeq],
+  ll_mode : Int32,
+  ll_tbl : FseEncodeTable?,
+  ll_hdr : Array[Byte],
+  of_mode : Int32,
+  of_tbl : FseEncodeTable?,
+  of_hdr : Array[Byte],
+  ml_mode : Int32,
+  ml_tbl : FseEncodeTable?,
+  ml_hdr : Array[Byte],
+  ll_codes : Array[Int32],
+  of_codes : Array[Int32],
+  ml_codes : Array[Int32],
+) using (tabs : ZstdEncTables) -> Array[Byte] {
+  let out : Array[Byte] = []
+  let num_seq = seqs.length()
+  if num_seq < 128 {
+    out.push(num_seq.to_byte())
+  } else if num_seq < 0x7F00 {
+    out.push(((num_seq >> 8) + 128).to_byte())
+    out.push((num_seq & 0xFF).to_byte())
+  } else {
+    let adj = num_seq - 0x7F00
+    out.push(b'\xFF')
+    out.push((adj & 0xFF).to_byte())
+    out.push(((adj >> 8) & 0xFF).to_byte())
+  }
+  let modes = (ll_mode << 6) | (of_mode << 4) | (ml_mode << 2)
+  out.push(modes.to_byte())
+  for b in ll_hdr {
+    out.push(b)
+  }
+  for b in of_hdr {
+    out.push(b)
+  }
+  for b in ml_hdr {
+    out.push(b)
+  }
+  given bw : RevBitWriter = RevBitWriter::new()
+  let last_i = num_seq - 1
+  let s_last = seqs[last_i]
+  let ll_c_last = ll_codes[last_i]
+  let ml_c_last = ml_codes[last_i]
+  let of_c_last = of_codes[last_i]
+  let mut ll_st = match ll_tbl {
+    Some(t) => t.init_state(ll_c_last)
+    None => 0
+  }
+  let mut ml_st = match ml_tbl {
+    Some(t) => t.init_state(ml_c_last)
+    None => 0
+  }
+  let mut of_st = match of_tbl {
+    Some(t) => t.init_state(of_c_last)
+    None => 0
+  }
+  rev_write_bits(
+    (s_last.ll - tabs.ll_base[ll_c_last]).reinterpret_as_uint(),
+    tabs.ll_extra[ll_c_last],
+  )
+  rev_write_bits(
+    (s_last.ml - tabs.ml_base[ml_c_last]).reinterpret_as_uint(),
+    tabs.ml_extra[ml_c_last],
+  )
+  rev_write_bits(
+    (s_last.of_val - (1 << of_c_last)).reinterpret_as_uint(),
+    of_c_last,
+  )
+  let mut i = last_i - 1
+  while i >= 0 {
+    let s = seqs[i]
+    let ll_c = ll_codes[i]
+    let ml_c = ml_codes[i]
+    let of_c = of_codes[i]
+    if of_tbl is Some(t) {
+      of_st = fse_encode_sym(t, of_st, of_c)
+    }
+    if ml_tbl is Some(t) {
+      ml_st = fse_encode_sym(t, ml_st, ml_c)
+    }
+    if ll_tbl is Some(t) {
+      ll_st = fse_encode_sym(t, ll_st, ll_c)
+    }
+    rev_write_bits(
+      (s.ll - tabs.ll_base[ll_c]).reinterpret_as_uint(),
+      tabs.ll_extra[ll_c],
+    )
+    rev_write_bits(
+      (s.ml - tabs.ml_base[ml_c]).reinterpret_as_uint(),
+      tabs.ml_extra[ml_c],
+    )
+    rev_write_bits((s.of_val - (1 << of_c)).reinterpret_as_uint(), of_c)
+    i -= 1
+  }
+  if ml_tbl is Some(t) {
+    rev_write_bits((ml_st - t.table_size).reinterpret_as_uint(), t.accuracy_log)
+  }
+  if of_tbl is Some(t) {
+    rev_write_bits((of_st - t.table_size).reinterpret_as_uint(), t.accuracy_log)
+  }
+  if ll_tbl is Some(t) {
+    rev_write_bits((ll_st - t.table_size).reinterpret_as_uint(), t.accuracy_log)
+  }
+  let seq_stream = bw.finish()
+  for b in seq_stream {
+    out.push(b)
+  }
+  out
+}
+
+///|
+fn find_best_match(
+  data : BytesView,
+  ip : Int32,
+  blk_end : Int32,
+  min_pos : Int32,
+  hash_tab : FixedArray[Int32],
+  chain : FixedArray[Int32],
+  params : MatchParams,
+  rep1 : Int32,
+  rep2 : Int32,
+  rep3 : Int32,
+  ll_here : Int32,
+  insert_only : Bool,
+) -> #(off : Int32, ml : Int32, of_val : Int32, is_rep : Bool) {
+  let h = zstd_hash4(data, ip)
+  let head_cand = hash_tab[h]
+  chain[ip & ZSTD_CHAIN_MASK] = head_cand
+  hash_tab[h] = ip
+  if insert_only {
+    return #(off = 0, ml = 0, of_val = 0, is_rep = false)
+  }
+  let val = zstd_read_le_u32(data, ip)
+  let mut best_off = 0
+  let mut best_ml = 0
+  let mut best_of_val = 0
+  let mut is_rep = false
+  let r_cands = if ll_here > 0 {
+    [(rep1, 1), (rep2, 2), (rep3, 3)]
+  } else {
+    [(rep2, 1), (rep3, 2), (rep1 - 1, 3)]
+  }
+  for pair in r_cands {
+    let (off, code) = pair
+    if off > 0 &&
+      ip - off >= min_pos &&
+      zstd_read_le_u32(data, ip - off) == val {
+      let mut m_end = ip + 4
+      let mut r_end = ip - off + 4
+      while m_end < blk_end && data[m_end] == data[r_end] {
+        m_end += 1
+        r_end += 1
+      }
+      let ml = m_end - ip
+      if ml > best_ml {
+        best_off = off
+        best_ml = ml
+        best_of_val = code
+        is_rep = true
+        if best_ml >= params.good_match {
+          return #(off = best_off, ml = best_ml, of_val = best_of_val, is_rep~)
+        }
+      }
+    }
+  }
+  let mut cand = head_cand
+  let mut steps = 0
+  while cand >= min_pos &&
+    ip - cand <= ZSTD_MAX_WINDOW_BYTES &&
+    ip - cand <= ZSTD_CHAIN_MASK &&
+    steps < params.max_chain {
+    if zstd_read_le_u32(data, cand) == val {
+      let mut m_end = ip + 4
+      let mut r_end = cand + 4
+      while m_end < blk_end && data[m_end] == data[r_end] {
+        m_end += 1
+        r_end += 1
+      }
+      let ml = m_end - ip
+      if ml > best_ml + (if is_rep { 1 } else { 0 }) {
+        best_off = ip - cand
+        best_ml = ml
+        best_of_val = best_off + 3
+        is_rep = false
+        if best_ml >= params.good_match {
+          break
+        }
+      }
+    }
+    let next_cand = chain[cand & ZSTD_CHAIN_MASK]
+    if next_cand >= cand {
+      break
+    }
+    cand = next_cand
+    steps += 1
+  }
+  #(off = best_off, ml = best_ml, of_val = best_of_val, is_rep~)
+}
+
+///|
+fn update_rep_state(
+  rep1 : Int32,
+  rep2 : Int32,
+  rep3 : Int32,
+  lit_len : Int32,
+  off : Int32,
+  of_val : Int32,
+  is_rep : Bool,
+) -> #(r1 : Int32, r2 : Int32, r3 : Int32) {
+  if is_rep {
+    if lit_len > 0 {
+      if of_val == 1 {
+        #(r1 = rep1, r2 = rep2, r3 = rep3)
+      } else if of_val == 2 {
+        #(r1 = rep2, r2 = rep1, r3 = rep3)
+      } else {
+        #(r1 = rep3, r2 = rep1, r3 = rep2)
+      }
+    } else if of_val == 1 {
+      #(r1 = rep2, r2 = rep1, r3 = rep3)
+    } else if of_val == 2 {
+      #(r1 = rep3, r2 = rep1, r3 = rep2)
+    } else {
+      #(r1 = rep1 - 1, r2 = rep1, r3 = rep2)
+    }
+  } else {
+    #(r1 = off, r2 = rep1, r3 = rep2)
+  }
+}
+
+///|
+fn approx_bit_cost_q8(freq : Int32, total : Int32) -> Int32 {
+  if freq <= 0 || total <= 0 {
+    return 2048
+  }
+  let scaled : Int64 = (total.to_int64() << 8) / freq.to_int64()
+  if scaled <= 256L {
+    return 256
+  }
+  let v = scaled.to_uint()
+  let lg = high_bit_u32(v)
+  let base = 1U << lg
+  let frac = (((v - base) << 8) / base).reinterpret_as_int()
+  let cost = (lg - 8) * 256 + frac
+  if cost < 128 {
+    128
+  } else if cost > 2560 { 2560 } else { cost }
+}
+
+///|
+fn estimate_match_cost_q8(
+  lit_len : Int32,
+  ml : Int32,
+  of_val : Int32,
+  is_rep : Bool,
+) using (tabs : ZstdEncTables) -> Int32 {
+  let ll_c = ll_to_code(lit_len, tabs.ll_base)
+  let ml_c = ml_to_code(ml, tabs.ml_base)
+  let of_c = of_to_code(of_val)
+  let base_seq = 2560
+  let extra = (tabs.ll_extra[ll_c] + tabs.ml_extra[ml_c] + of_c) * 256
+  let rep_bias = if is_rep { 0 } else { 1024 }
+  base_seq + extra + rep_bias
+}
+
+///|
+fn parse_block_optimal(
+  data : BytesView,
+  blk_start : Int32,
+  blk_len : Int32,
+  min_pos : Int32,
+  hash_tab : FixedArray[Int32],
+  chain : FixedArray[Int32],
+  rep_state : Array[Int32],
+  params : MatchParams,
+) using (tabs : ZstdEncTables) -> #(
+  literals : Array[Byte],
+  seqs : Array[ZstdSeq],
+) {
+  ignore(tabs)
+  let literals : Array[Byte] = []
+  let seqs : Array[ZstdSeq] = []
+  let freqs = FixedArray::make(256, 0)
+  for i in 0..<blk_len {
+    freqs[data[blk_start + i].to_int()] += 1
+  }
+  let lit_cost = FixedArray::makei(
+    256,
+    fn(b) { (approx_bit_cost_q8(freqs[b], blk_len) + 2048) >> 1 },
+  )
+  let mut r1 = rep_state[0]
+  let mut r2 = rep_state[1]
+  let mut r3 = rep_state[2]
+  let mut carry_lit = 0
+  let mut s_off = 0
+  let max_inf : Int32 = 1073741823
+  while s_off < blk_len {
+    let rem = blk_len - s_off
+    let slen = if rem < params.opt_chunk { rem } else { params.opt_chunk }
+    let s_abs = blk_start + s_off
+    let s_end = s_abs + slen
+    let dp_len = slen + 1
+    let cost = FixedArray::make(dp_len, max_inf)
+    let prev_pos = FixedArray::make(dp_len, -1)
+    let prev_ml = FixedArray::make(dp_len, 0)
+    let prev_ofv = FixedArray::make(dp_len, 0)
+    let lit_run = FixedArray::make(dp_len, carry_lit)
+    let rep1_at = FixedArray::make(dp_len, r1)
+    let rep2_at = FixedArray::make(dp_len, r2)
+    let rep3_at = FixedArray::make(dp_len, r3)
+    cost[0] = 0
+    let mut i = 0
+    while i < slen {
+      let cur_cost = cost[i]
+      let abs_ip = s_abs + i
+      let b = data[abs_ip].to_int()
+      let lc = cur_cost + lit_cost[b]
+      if lc < cost[i + 1] {
+        cost[i + 1] = lc
+        prev_pos[i + 1] = i
+        prev_ml[i + 1] = 0
+        lit_run[i + 1] = lit_run[i] + 1
+        rep1_at[i + 1] = rep1_at[i]
+        rep2_at[i + 1] = rep2_at[i]
+        rep3_at[i + 1] = rep3_at[i]
+      }
+      if abs_ip <= s_end - 4 {
+        let h = zstd_hash4(data, abs_ip)
+        let head_cand = hash_tab[h]
+        chain[abs_ip & ZSTD_CHAIN_MASK] = head_cand
+        hash_tab[h] = abs_ip
+        let val = zstd_read_le_u32(data, abs_ip)
+        let ll_here = lit_run[i]
+        let cr1 = rep1_at[i]
+        let cr2 = rep2_at[i]
+        let cr3 = rep3_at[i]
+        let r_cands = if ll_here > 0 {
+          [(cr1, 1), (cr2, 2), (cr3, 3)]
+        } else {
+          [(cr2, 1), (cr3, 2), (cr1 - 1, 3)]
+        }
+        let mut best_ml_seen = 0
+        for pair in r_cands {
+          let (off, code) = pair
+          if off > 0 &&
+            abs_ip - off >= min_pos &&
+            abs_ip - off <= abs_ip - 1 &&
+            off <= ZSTD_MAX_WINDOW_BYTES &&
+            zstd_read_le_u32(data, abs_ip - off) == val {
+            let mut m_end = abs_ip + 4
+            let mut r_end = abs_ip - off + 4
+            while m_end < s_end && data[m_end] == data[r_end] {
+              m_end += 1
+              r_end += 1
+            }
+            let max_ml = m_end - abs_ip
+            let #(r1 = nr1, r2 = nr2, r3 = nr3) = update_rep_state(
+              cr1,
+              cr2,
+              cr3,
+              ll_here,
+              off,
+              code,
+              true,
+            )
+            let mut try_ml = max_ml
+            let min_try = if max_ml > 7 { max_ml - 4 } else { 4 }
+            while try_ml >= min_try {
+              let mc = cur_cost +
+                estimate_match_cost_q8(ll_here, try_ml, code, true)
+              let nxt = i + try_ml
+              if mc < cost[nxt] {
+                cost[nxt] = mc
+                prev_pos[nxt] = i
+                prev_ml[nxt] = try_ml
+                prev_ofv[nxt] = code
+                lit_run[nxt] = 0
+                rep1_at[nxt] = nr1
+                rep2_at[nxt] = nr2
+                rep3_at[nxt] = nr3
+              }
+              try_ml -= 1
+            }
+            if max_ml > best_ml_seen {
+              best_ml_seen = max_ml
+            }
+          }
+        }
+        let mut cand = head_cand
+        let mut steps = 0
+        while cand >= min_pos &&
+          abs_ip - cand <= ZSTD_MAX_WINDOW_BYTES &&
+          abs_ip - cand <= ZSTD_CHAIN_MASK &&
+          steps < params.max_chain &&
+          best_ml_seen < params.good_match {
+          if zstd_read_le_u32(data, cand) == val {
+            let mut m_end = abs_ip + 4
+            let mut r_end = cand + 4
+            while m_end < s_end && data[m_end] == data[r_end] {
+              m_end += 1
+              r_end += 1
+            }
+            let max_ml = m_end - abs_ip
+            if max_ml > best_ml_seen {
+              let off = abs_ip - cand
+              let ofv = off + 3
+              let #(r1 = nr1, r2 = nr2, r3 = nr3) = update_rep_state(
+                cr1,
+                cr2,
+                cr3,
+                ll_here,
+                off,
+                ofv,
+                false,
+              )
+              let mut try_ml = max_ml
+              let min_try = if max_ml > 7 { max_ml - 4 } else { 4 }
+              while try_ml >= min_try {
+                let mc = cur_cost +
+                  estimate_match_cost_q8(ll_here, try_ml, ofv, false)
+                let nxt = i + try_ml
+                if mc < cost[nxt] {
+                  cost[nxt] = mc
+                  prev_pos[nxt] = i
+                  prev_ml[nxt] = try_ml
+                  prev_ofv[nxt] = ofv
+                  lit_run[nxt] = 0
+                  rep1_at[nxt] = nr1
+                  rep2_at[nxt] = nr2
+                  rep3_at[nxt] = nr3
+                }
+                try_ml -= 1
+              }
+              best_ml_seen = max_ml
+            }
+          }
+          let next_cand = chain[cand & ZSTD_CHAIN_MASK]
+          if next_cand >= cand {
+            break
+          }
+          cand = next_cand
+          steps += 1
+        }
+      }
+      i += 1
+    }
+    let rev_ops : Array[(Int32, Int32, Int32)] = []
+    let mut cur = slen
+    while cur > 0 {
+      let p = prev_pos[cur]
+      let ml = prev_ml[cur]
+      if ml > 0 {
+        rev_ops.push((p, ml, prev_ofv[cur]))
+      }
+      cur = p
+    }
+    let mut anchor = 0
+    let mut k = rev_ops.length() - 1
+    while k >= 0 {
+      let (mpos, ml, ofv) = rev_ops[k]
+      let ll = mpos - anchor + carry_lit
+      carry_lit = 0
+      for j in anchor..<mpos {
+        literals.push(data[s_abs + j])
+      }
+      seqs.push({ ll, of_val: ofv, ml, })
+      anchor = mpos + ml
+      k -= 1
+    }
+    for j in anchor..<slen {
+      literals.push(data[s_abs + j])
+    }
+    carry_lit = carry_lit + (slen - anchor)
+    r1 = rep1_at[slen]
+    r2 = rep2_at[slen]
+    r3 = rep3_at[slen]
+    s_off += slen
+  }
+  rep_state[0] = r1
+  rep_state[1] = r2
+  rep_state[2] = r3
+  #(literals~, seqs~)
+}
+
+///|
+fn encode_compressed_block(
+  data : BytesView,
+  blk_start : Int32,
+  blk_len : Int32,
+  min_pos : Int32,
+  hash_tab : FixedArray[Int32],
+  chain : FixedArray[Int32],
+  rep_state : Array[Int32],
+  prev_huff : HuffEncodeTable?,
+  params : MatchParams,
+) using (tabs : ZstdEncTables) -> #(
+  compressed : Bytes?,
+  next_huff : HuffEncodeTable?,
+) {
+  let blk_end = blk_start + blk_len
+  let #(literals~, seqs~, rep1~, rep2~, rep3~) = if params.optimal &&
+    blk_len >= 64 {
+    let saved_rep = [rep_state[0], rep_state[1], rep_state[2]]
+    let #(literals = lits, seqs = sq) = parse_block_optimal(
+      data,
+      blk_start,
+      blk_len,
+      min_pos,
+      hash_tab,
+      chain,
+      saved_rep,
+      params,
+    )
+    #(
+      literals = lits,
+      seqs = sq,
+      rep1 = saved_rep[0],
+      rep2 = saved_rep[1],
+      rep3 = saved_rep[2],
+    )
+  } else {
+    let literals : Array[Byte] = []
+    let seqs : Array[ZstdSeq] = []
+    let mut rep1 = rep_state[0]
+    let mut rep2 = rep_state[1]
+    let mut rep3 = rep_state[2]
+    let mut anchor = blk_start
+    let mut ip = blk_start
+    let limit = blk_end - 4
+    let mut miss = 0
+    while ip <= limit {
+      let ll_here = ip - anchor
+      let #(
+        off = off0,
+        ml = ml0,
+        of_val = of0,
+        is_rep = rep0,
+      ) = find_best_match(
+        data,
+        ip,
+        blk_end,
+        min_pos,
+        hash_tab,
+        chain,
+        params,
+        rep1,
+        rep2,
+        rep3,
+        ll_here,
+        false,
+      )
+      let mut best_off = off0
+      let mut best_ml = ml0
+      let mut best_of_val = of0
+      let mut is_rep = rep0
+      if params.lazy_match &&
+        best_off > 0 &&
+        best_ml < params.good_match &&
+        ip + 1 <= limit {
+        let #(
+          off = off2,
+          ml = ml2,
+          of_val = of_val2,
+          is_rep = is_rep2,
+        ) = find_best_match(
+          data,
+          ip + 1,
+          blk_end,
+          min_pos,
+          hash_tab,
+          chain,
+          params,
+          rep1,
+          rep2,
+          rep3,
+          ll_here + 1,
+          false,
+        )
+        if off2 > 0 && ml2 > best_ml + 1 {
+          best_off = off2
+          best_ml = ml2
+          best_of_val = of_val2
+          is_rep = is_rep2
+          ip += 1
+        }
+      }
+      if best_off > 0 {
+        miss = 0
+        let lit_len = ip - anchor
+        for k in anchor..<ip {
+          literals.push(data[k])
+        }
+        seqs.push({ ll: lit_len, of_val: best_of_val, ml: best_ml, })
+        let #(r1 = nr1, r2 = nr2, r3 = nr3) = update_rep_state(
+          rep1,
+          rep2,
+          rep3,
+          lit_len,
+          best_off,
+          best_of_val,
+          is_rep,
+        )
+        rep1 = nr1
+        rep2 = nr2
+        rep3 = nr3
+        let m_end = ip + best_ml
+        if params.max_chain >= 8 {
+          let mut ins = ip + 1
+          let ins_limit = if m_end < limit { m_end } else { limit }
+          while ins < ins_limit {
+            let _ = find_best_match(
+              data,
+              ins,
+              blk_end,
+              min_pos,
+              hash_tab,
+              chain,
+              params,
+              rep1,
+              rep2,
+              rep3,
+              0,
+              true,
+            )
+            ins += 1
+          }
+        }
+        ip = m_end
+        anchor = ip
+      } else {
+        miss += 1
+        ip += if params.fast_skip { 1 + (miss >> 5) } else { 1 }
+      }
+    }
+    for k in anchor..<blk_end {
+      literals.push(data[k])
+    }
+    #(literals~, seqs~, rep1~, rep2~, rep3~)
+  }
+  let out : Array[Byte] = []
+  let next_huff = encode_literals_section(out, literals, prev_huff)
+  let num_seq = seqs.length()
+  if num_seq == 0 {
+    out.push(b'\x00')
+  } else {
+    let ll_codes : Array[Int32] = Array::makei(
+      num_seq,
+      fn(i) { ll_to_code(seqs[i].ll, tabs.ll_base) },
+    )
+    let of_codes : Array[Int32] = Array::makei(
+      num_seq,
+      fn(i) { of_to_code(seqs[i].of_val) },
+    )
+    let ml_codes : Array[Int32] = Array::makei(
+      num_seq,
+      fn(i) { ml_to_code(seqs[i].ml, tabs.ml_base) },
+    )
+    let predef_seq = encode_sequences_bytes(
+      seqs,
+      0,
+      Some(tabs.ll_enc),
+      [],
+      0,
+      Some(tabs.of_enc),
+      [],
+      0,
+      Some(tabs.ml_enc),
+      [],
+      ll_codes,
+      of_codes,
+      ml_codes,
+    )
+    let mut best_seq = predef_seq
+    if num_seq >= 16 {
+      let #(mode = ll_m, table = ll_t, hdr = ll_h) = choose_seq_encoder(
+        ll_codes,
+        35,
+        tabs.ll_enc,
+        6,
+      )
+      let #(mode = of_m, table = of_t, hdr = of_h) = choose_seq_encoder(
+        of_codes,
+        31,
+        tabs.of_enc,
+        5,
+      )
+      let #(mode = ml_m, table = ml_t, hdr = ml_h) = choose_seq_encoder(
+        ml_codes,
+        52,
+        tabs.ml_enc,
+        6,
+      )
+      if ll_m != 0 || of_m != 0 || ml_m != 0 {
+        let custom_seq = encode_sequences_bytes(
+          seqs,
+          ll_m,
+          ll_t,
+          ll_h,
+          of_m,
+          of_t,
+          of_h,
+          ml_m,
+          ml_t,
+          ml_h,
+          ll_codes,
+          of_codes,
+          ml_codes,
+        )
+        if custom_seq.length() < best_seq.length() {
+          best_seq = custom_seq
+        }
+      }
+      if params.fse_bonus_log > 0 && num_seq >= 128 {
+        let b = params.fse_bonus_log
+        let #(mode = ll_m2, table = ll_t2, hdr = ll_h2) = choose_seq_encoder(
+          ll_codes,
+          35,
+          tabs.ll_enc,
+          6 + b,
+        )
+        let #(mode = of_m2, table = of_t2, hdr = of_h2) = choose_seq_encoder(
+          of_codes,
+          31,
+          tabs.of_enc,
+          5 + b,
+        )
+        let #(mode = ml_m2, table = ml_t2, hdr = ml_h2) = choose_seq_encoder(
+          ml_codes,
+          52,
+          tabs.ml_enc,
+          6 + b,
+        )
+        if ll_m2 != 0 || of_m2 != 0 || ml_m2 != 0 {
+          let custom_seq2 = encode_sequences_bytes(
+            seqs,
+            ll_m2,
+            ll_t2,
+            ll_h2,
+            of_m2,
+            of_t2,
+            of_h2,
+            ml_m2,
+            ml_t2,
+            ml_h2,
+            ll_codes,
+            of_codes,
+            ml_codes,
+          )
+          if custom_seq2.length() < best_seq.length() {
+            best_seq = custom_seq2
+          }
+        }
+      }
+    }
+    for b in best_seq {
+      out.push(b)
+    }
+  }
+  if out.length() >= blk_len {
+    return #(compressed = None, next_huff = prev_huff)
+  }
+  rep_state[0] = rep1
+  rep_state[1] = rep2
+  rep_state[2] = rep3
+  #(compressed = Some(Bytes::from_array(out)), next_huff~)
+}
+
+///|
+/// Compresses `data` into a standard RFC 8878 Zstandard frame using multi-level
+/// hash-chain / lazy (`level 1..=9`) or optimal DP (`level 10..=19`) LZ77 matching,
+/// 1- or 4-stream canonical Huffman literals with `Treeless` reuse, optional
+/// formatted/raw preset dictionary, and RLE / custom normalized / predefined FSE
+/// sequences. Zero module-level `let` heap globals — safe across `braid` workers.
+pub fn compress(
+  data : BytesView,
+  level~ : Int32 = 3,
+  content_checksum~ : Bool = true,
+  dictionary? : BytesView,
+) -> Bytes {
+  let params = match_params_for_level(level)
+  given _tabs : ZstdEncTables = make_zstd_enc_tables()
+  let total = data.length()
+  let #(
+    dict_id~,
+    content = dict_content,
+    rep1 = init_r1,
+    rep2 = init_r2,
+    rep3 = init_r3,
+  ) = match dictionary {
+    Some(d) => parse_zstd_dict_for_encode(d)
+    None => #(dict_id = 0U, content = b"", rep1 = 1, rep2 = 4, rep3 = 8)
+  }
+  let dict_flag = if dict_id != 0U { 0x03 } else { 0 }
+  let out : Array[Byte] = []
+  zstd_push_le_u32(out, ZSTD_FRAME_MAGIC)
+  let csum_bit = if content_checksum { 0x04 } else { 0 }
+  if total <= ZSTD_MAX_WINDOW_BYTES {
+    if total < 256 {
+      out.push((0x20 | csum_bit | dict_flag).to_byte())
+      if dict_id != 0U {
+        zstd_push_le_u32(out, dict_id)
+      }
+      out.push(total.to_byte())
+    } else if total < 65792 {
+      out.push((0x60 | csum_bit | dict_flag).to_byte())
+      if dict_id != 0U {
+        zstd_push_le_u32(out, dict_id)
+      }
+      zstd_push_le_u16(out, total - 256)
+    } else {
+      out.push((0xA0 | csum_bit | dict_flag).to_byte())
+      if dict_id != 0U {
+        zstd_push_le_u32(out, dict_id)
+      }
+      zstd_push_le_u32(out, total.reinterpret_as_uint())
+    }
+  } else {
+    out.push((0x80 | csum_bit | dict_flag).to_byte())
+    out.push(b'\x58')
+    if dict_id != 0U {
+      zstd_push_le_u32(out, dict_id)
+    }
+    zstd_push_le_u32(out, total.reinterpret_as_uint())
+  }
+  if total == 0 {
+    zstd_write_block_header(out, true, 0, 0)
+  } else {
+    let hash_tab = FixedArray::make(65536, -1)
+    let chain = FixedArray::make(ZSTD_CHAIN_MASK + 1, -1)
+    let rep_state : Array[Int32] = [init_r1, init_r2, init_r3]
+    let mut prev_huff : HuffEncodeTable? = None
+    let dlen = dict_content.length()
+    let d_keep = if dlen > ZSTD_CHAIN_MASK { ZSTD_CHAIN_MASK } else { dlen }
+    let work_view : BytesView = if d_keep > 0 {
+      let combined = FixedArray::make(d_keep + total, b'\x00')
+      let d_start = dlen - d_keep
+      for i in 0..<d_keep {
+        combined[i] = dict_content[d_start + i]
+      }
+      for i in 0..<total {
+        combined[d_keep + i] = data[i]
+      }
+      let cv = combined.unsafe_reinterpret_as_bytes()[:]
+      let mut di = 0
+      while di + 4 <= d_keep {
+        let h = zstd_hash4(cv, di)
+        chain[di & ZSTD_CHAIN_MASK] = hash_tab[h]
+        hash_tab[h] = di
+        di += 1
+      }
+      cv
+    } else {
+      data
+    }
+    let work_end = d_keep + total
+    let mut pos = d_keep
+    while pos < work_end {
+      let rem = work_end - pos
+      let blk_len = if rem < ZSTD_BLOCK_MAX_SIZE {
+        rem
+      } else {
+        ZSTD_BLOCK_MAX_SIZE
+      }
+      let is_last = pos + blk_len >= work_end
+      let blk = work_view[pos:pos + blk_len]
+      let min_pos = if pos > ZSTD_CHAIN_MASK {
+        pos - ZSTD_CHAIN_MASK
+      } else {
+        0
+      }
+      if blk_len >= 4 && is_uniform_block(blk) {
+        zstd_write_block_header(out, is_last, 1, blk_len)
+        out.push(blk[0])
+      } else {
+        let #(
+          compressed = comp_opt,
+          next_huff = new_huff,
+        ) = encode_compressed_block(
+          work_view,
+          pos,
+          blk_len,
+          min_pos,
+          hash_tab,
+          chain,
+          rep_state,
+          prev_huff,
+          params,
+        )
+        match comp_opt {
+          Some(comp) => {
+            prev_huff = new_huff
+            zstd_write_block_header(out, is_last, 2, comp.length())
+            for b in comp {
+              out.push(b)
+            }
+          }
+          None => {
+            zstd_write_block_header(out, is_last, 0, blk_len)
+            for b in blk {
+              out.push(b)
+            }
+          }
+        }
+      }
+      pos += blk_len
+    }
+  }
+  if content_checksum {
+    let cs = (@checksum.xxh64(data, seed=0UL) & 0xFFFFFFFFUL).to_uint()
+    zstd_push_le_u32(out, cs)
+  }
+  Bytes::from_array(out)
+}
+
+///|
+/// Streaming RFC 8878 Zstandard encoder emitting incremental 128 KiB blocks
+/// with a rolling window descriptor and optional trailing XXH64 checksum.
+struct StreamEncoder {
+  out : Array[Byte]
+  window : Array[Byte]
+  hash_tab : FixedArray[Int32]
+  chain : FixedArray[Int32]
+  rep_state : Array[Int32]
+  mut prev_huff : HuffEncodeTable?
+  hasher : @checksum.Xxh64
+  content_checksum : Bool
+  params : MatchParams
+  tabs : ZstdEncTables
+  mut pending_start : Int32
+  mut finished : Bool
+}
+
+///|
+pub fn StreamEncoder::new(
+  level~ : Int32 = 3,
+  content_checksum~ : Bool = true,
+  dictionary? : BytesView,
+) -> StreamEncoder {
+  let #(
+    dict_id~,
+    content = dict_content,
+    rep1 = init_r1,
+    rep2 = init_r2,
+    rep3 = init_r3,
+  ) = match dictionary {
+    Some(d) => parse_zstd_dict_for_encode(d)
+    None => #(dict_id = 0U, content = b"", rep1 = 1, rep2 = 4, rep3 = 8)
+  }
+  let dict_flag = if dict_id != 0U { 0x03 } else { 0 }
+  let out : Array[Byte] = []
+  zstd_push_le_u32(out, ZSTD_FRAME_MAGIC)
+  let csum_bit = if content_checksum { 0x04 } else { 0 }
+  out.push((csum_bit | dict_flag).to_byte())
+  out.push(b'\x58')
+  if dict_id != 0U {
+    zstd_push_le_u32(out, dict_id)
+  }
+  let hash_tab = FixedArray::make(65536, -1)
+  let chain = FixedArray::make(ZSTD_CHAIN_MASK + 1, -1)
+  let window : Array[Byte] = []
+  let dlen = dict_content.length()
+  let d_keep = if dlen > ZSTD_CHAIN_MASK { ZSTD_CHAIN_MASK } else { dlen }
+  if d_keep > 0 {
+    let d_start = dlen - d_keep
+    for i in 0..<d_keep {
+      window.push(dict_content[d_start + i])
+    }
+    let wv = Bytes::from_array(window)[:]
+    let mut di = 0
+    while di + 4 <= d_keep {
+      let h = zstd_hash4(wv, di)
+      chain[di & ZSTD_CHAIN_MASK] = hash_tab[h]
+      hash_tab[h] = di
+      di += 1
+    }
+  }
+  {
+    out,
+    window,
+    hash_tab,
+    chain,
+    rep_state: [init_r1, init_r2, init_r3],
+    prev_huff: None,
+    hasher: @checksum.Xxh64::new(seed=0UL),
+    content_checksum,
+    params: match_params_for_level(level),
+    tabs: make_zstd_enc_tables(),
+    pending_start: d_keep,
+    finished: false,
+  }
+}
+
+///|
+fn StreamEncoder::flush_block(
+  self : StreamEncoder,
+  blk_len : Int32,
+  is_last : Bool,
+) -> Unit {
+  let pos = self.pending_start
+  let view = Bytes::from_array(self.window)[:]
+  let blk = view[pos:pos + blk_len]
+  let min_pos = if pos > ZSTD_CHAIN_MASK { pos - ZSTD_CHAIN_MASK } else { 0 }
+  if blk_len >= 4 && is_uniform_block(blk) {
+    zstd_write_block_header(self.out, is_last, 1, blk_len)
+    self.out.push(blk[0])
+  } else if blk_len == 0 {
+    zstd_write_block_header(self.out, is_last, 0, 0)
+  } else {
+    given _tabs : ZstdEncTables = self.tabs
+    let #(
+      compressed = comp_opt,
+      next_huff = new_huff,
+    ) = encode_compressed_block(
+      view,
+      pos,
+      blk_len,
+      min_pos,
+      self.hash_tab,
+      self.chain,
+      self.rep_state,
+      self.prev_huff,
+      self.params,
+    )
+    match comp_opt {
+      Some(comp) => {
+        self.prev_huff = new_huff
+        zstd_write_block_header(self.out, is_last, 2, comp.length())
+        for b in comp {
+          self.out.push(b)
+        }
+      }
+      None => {
+        zstd_write_block_header(self.out, is_last, 0, blk_len)
+        for b in blk {
+          self.out.push(b)
+        }
+      }
+    }
+  }
+  self.pending_start += blk_len
+}
+
+///|
+/// Appends uncompressed bytes to the stream, emitting full 128 KiB blocks as ready.
+pub fn StreamEncoder::write(self : StreamEncoder, data : BytesView) -> Unit {
+  if self.finished || data.length() == 0 {
+    return
+  }
+  if self.content_checksum {
+    self.hasher.update(data)
+  }
+  for b in data {
+    self.window.push(b)
+  }
+  while self.window.length() - self.pending_start > ZSTD_BLOCK_MAX_SIZE {
+    self.flush_block(ZSTD_BLOCK_MAX_SIZE, false)
+  }
+}
+
+///|
+/// Finalizes the RFC 8878 frame and returns the complete compressed bytes.
+pub fn StreamEncoder::finish(self : StreamEncoder) -> Bytes {
+  if !self.finished {
+    let mut rem = self.window.length() - self.pending_start
+    while rem > ZSTD_BLOCK_MAX_SIZE {
+      self.flush_block(ZSTD_BLOCK_MAX_SIZE, false)
+      rem -= ZSTD_BLOCK_MAX_SIZE
+    }
+    self.flush_block(rem, true)
+    if self.content_checksum {
+      let cs = (self.hasher.value() & 0xFFFFFFFFUL).to_uint()
+      zstd_push_le_u32(self.out, cs)
+    }
+    self.finished = true
+  }
+  Bytes::from_array(self.out)
+}

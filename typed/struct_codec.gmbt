@@ -1,0 +1,528 @@
+///|
+/// Lightweight little-endian binary frame buffer for zero-boilerplate
+/// compressed `NamedTuple` and `pub(all) struct` serialization.
+pub struct FrameBuf {
+  buf : Array[Byte]
+}
+
+///|
+pub fn FrameBuf::new() -> FrameBuf {
+  { buf: [], }
+}
+
+///|
+pub fn FrameBuf::push_byte(self : FrameBuf, b : Byte) -> Unit {
+  self.buf.push(b)
+}
+
+///|
+pub fn FrameBuf::push_u32_le(self : FrameBuf, v : UInt32) -> Unit {
+  self.buf.push((v & 0xFFU).to_byte())
+  self.buf.push(((v >> 8) & 0xFFU).to_byte())
+  self.buf.push(((v >> 16) & 0xFFU).to_byte())
+  self.buf.push(((v >> 24) & 0xFFU).to_byte())
+}
+
+///|
+pub fn FrameBuf::push_u64_le(self : FrameBuf, v : UInt64) -> Unit {
+  self.push_u32_le(v.to_uint())
+  self.push_u32_le((v >> 32).to_uint())
+}
+
+///|
+pub fn FrameBuf::push_bytes(self : FrameBuf, data : BytesView) -> Unit {
+  for b in data {
+    self.buf.push(b)
+  }
+}
+
+///|
+pub fn FrameBuf::to_bytes(self : FrameBuf) -> Bytes {
+  Bytes::from_array(self.buf)
+}
+
+///|
+/// Cursor over a decoded binary frame buffer.
+pub struct FrameReader {
+  data : Bytes
+  mut pos : Int32
+}
+
+///|
+pub fn FrameReader::new(data : Bytes) -> FrameReader {
+  { data, pos: 0, }
+}
+
+///|
+pub fn FrameReader::remaining(self : FrameReader) -> Int32 {
+  self.data.length() - self.pos
+}
+
+///|
+pub fn FrameReader::read_byte(
+  self : FrameReader,
+) -> Byte raise @compress.CompressError {
+  if self.pos >= self.data.length() {
+    raise @compress.CompressError::truncated("typed frame: unexpected EOF")
+  }
+  let b = self.data[self.pos]
+  self.pos += 1
+  b
+}
+
+///|
+pub fn FrameReader::read_u32_le(
+  self : FrameReader,
+) -> UInt32 raise @compress.CompressError {
+  if self.pos + 4 > self.data.length() {
+    raise @compress.CompressError::truncated("typed frame: truncated u32")
+  }
+  let p = self.pos
+  let v : UInt32 = self.data[p].to_uint() | (self.data[p + 1].to_uint() << 8) |
+    (self.data[p + 2].to_uint() << 16) |
+    (self.data[p + 3].to_uint() << 24)
+  self.pos = p + 4
+  v
+}
+
+///|
+pub fn FrameReader::read_u64_le(
+  self : FrameReader,
+) -> UInt64 raise @compress.CompressError {
+  let lo = self.read_u32_le().to_uint64()
+  let hi = self.read_u32_le().to_uint64()
+  lo | (hi << 32)
+}
+
+///|
+pub fn FrameReader::read_bytes(
+  self : FrameReader,
+  len : Int32,
+) -> Bytes raise @compress.CompressError {
+  if len < 0 || len > self.remaining() {
+    raise @compress.CompressError::truncated(
+      "typed frame: truncated byte slice",
+    )
+  }
+  let out = self.data[self.pos:self.pos + len].to_owned()
+  self.pos += len
+  out
+}
+
+///|
+/// Trait implemented by scalar and container field types that participate in
+/// zero-boilerplate compressed struct/row serialization (`All[R, CodecFrame]`).
+pub(open) trait CodecFrame {
+  fn write_frame(Self, FrameBuf) -> Unit
+  fn read_frame(FrameReader) -> Self raise @compress.CompressError
+}
+
+///|
+pub fn[T : CodecFrame] write_frame_val(buf : FrameBuf, value : T) -> Unit {
+  CodecFrame::write_frame(value, buf)
+}
+
+///|
+pub fn[T : CodecFrame] read_frame_val(
+  r : FrameReader,
+) -> T raise @compress.CompressError {
+  T::read_frame(r)
+}
+
+///|
+pub impl CodecFrame for Bool with fn write_frame(self, buf) {
+  buf.push_byte(if self { b'\x01' } else { b'\x00' })
+}
+
+///|
+pub impl CodecFrame for Bool with fn read_frame(
+  r,
+) -> Bool raise @compress.CompressError {
+  match r.read_byte() {
+    b'\x00' => false
+    b'\x01' => true
+    _ => raise @compress.CompressError::invalid_stream("typed frame: bad bool")
+  }
+}
+
+///|
+pub impl CodecFrame for Byte with write_frame(self, buf) {
+  buf.push_byte(self)
+}
+
+///|
+pub impl CodecFrame for Byte with read_frame(r) {
+  r.read_byte()
+}
+
+///|
+pub impl CodecFrame for Int32 with write_frame(self, buf) {
+  buf.push_u32_le(self.reinterpret_as_uint())
+}
+
+///|
+pub impl CodecFrame for Int32 with read_frame(r) {
+  r.read_u32_le().reinterpret_as_int()
+}
+
+///|
+pub impl CodecFrame for UInt32 with write_frame(self, buf) {
+  buf.push_u32_le(self)
+}
+
+///|
+pub impl CodecFrame for UInt32 with read_frame(r) {
+  r.read_u32_le()
+}
+
+///|
+pub impl CodecFrame for Int64 with write_frame(self, buf) {
+  buf.push_u64_le(self.reinterpret_as_uint64())
+}
+
+///|
+pub impl CodecFrame for Int64 with read_frame(r) {
+  r.read_u64_le().reinterpret_as_int64()
+}
+
+///|
+pub impl CodecFrame for UInt64 with write_frame(self, buf) {
+  buf.push_u64_le(self)
+}
+
+///|
+pub impl CodecFrame for UInt64 with read_frame(r) {
+  r.read_u64_le()
+}
+
+///|
+pub impl CodecFrame for Double with write_frame(self, buf) {
+  buf.push_u64_le(self.reinterpret_as_uint64())
+}
+
+///|
+pub impl CodecFrame for Double with read_frame(r) {
+  r.read_u64_le().reinterpret_as_double()
+}
+
+///|
+pub impl CodecFrame for Bytes with write_frame(self, buf) {
+  buf.push_u32_le(self.length().reinterpret_as_uint())
+  buf.push_bytes(self[:])
+}
+
+///|
+pub impl CodecFrame for Bytes with read_frame(r) {
+  let n = r.read_u32_le().reinterpret_as_int()
+  r.read_bytes(n)
+}
+
+///|
+pub impl CodecFrame for String with fn write_frame(self, buf) {
+  let mut count = 0
+  for _ in self {
+    count += 1
+  }
+  buf.push_u32_le(count.reinterpret_as_uint())
+  for ch in self {
+    buf.push_u32_le(ch.to_int().reinterpret_as_uint())
+  }
+}
+
+///|
+pub impl CodecFrame for String with fn read_frame(
+  r,
+) -> String raise @compress.CompressError {
+  let n = r.read_u32_le().reinterpret_as_int()
+  if n < 0 || n > r.remaining() / 4 {
+    raise @compress.CompressError::truncated("typed frame: truncated string")
+  }
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    let cp = r.read_u32_le().reinterpret_as_int()
+    match cp.to_char() {
+      Some(ch) => sb.write_char(ch)
+      None =>
+        raise @compress.CompressError::invalid_stream(
+          "typed frame: invalid unicode scalar",
+        )
+    }
+  }
+  sb.to_string()
+}
+
+///|
+pub impl[T : CodecFrame] CodecFrame for Option[T] with fn write_frame(
+  self,
+  buf,
+) {
+  match self {
+    None => buf.push_byte(b'\x00')
+    Some(v) => {
+      buf.push_byte(b'\x01')
+      write_frame_val(buf, v)
+    }
+  }
+}
+
+///|
+pub impl[T : CodecFrame] CodecFrame for Option[T] with fn read_frame(
+  r,
+) -> Option[T] raise @compress.CompressError {
+  match r.read_byte() {
+    b'\x00' => None
+    b'\x01' => Some(read_frame_val(r))
+    _ =>
+      raise @compress.CompressError::invalid_stream("typed frame: bad option")
+  }
+}
+
+///|
+pub impl[T : CodecFrame] CodecFrame for Array[T] with fn write_frame(
+  self,
+  buf,
+) {
+  buf.push_u32_le(self.length().reinterpret_as_uint())
+  for item in self {
+    write_frame_val(buf, item)
+  }
+}
+
+///|
+pub impl[T : CodecFrame] CodecFrame for Array[T] with fn read_frame(
+  r,
+) -> Array[T] raise @compress.CompressError {
+  let n = r.read_u32_le().reinterpret_as_int()
+  if n < 0 || n > r.remaining() {
+    raise @compress.CompressError::invalid_stream(
+      "typed frame: invalid array length",
+    )
+  }
+  let out : Array[T] = []
+  for _ in 0..<n {
+    out.push(read_frame_val(r))
+  }
+  out
+}
+
+///|
+/// Writes every field of a `NamedTuple` row into `buf` in declaration order
+/// via `#inline match` with zero runtime reflection.
+#graft.monomorph
+pub fn[R : NamedTuple] write_frame_row(
+  buf : FrameBuf,
+  row : R,
+) -> Unit where All[R, CodecFrame] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      write_frame_val(buf, v)
+      write_frame_row[Rest](buf, rest)
+    }
+  }
+}
+
+///|
+/// Reads every field of a `NamedTuple` row from `r` in declaration order.
+#graft.monomorph
+pub fn[R : NamedTuple] read_frame_row(
+  r : FrameReader,
+) -> R raise @compress.CompressError where All[R, CodecFrame] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = read_frame_val(r)
+      let rest : Rest = read_frame_row[Rest](r)
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+/// Writes every element of a positional `Tuple` into `buf` in declaration order
+/// via `#inline match` with zero runtime reflection.
+#graft.monomorph
+pub fn[T : Tuple] write_frame_tuple(
+  buf : FrameBuf,
+  tup : T,
+) -> Unit where All[T, CodecFrame] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let (h_val, t_rest) = @tuple.split_head(tup)
+      write_frame_val(buf, h_val)
+      write_frame_tuple[Tail](buf, t_rest)
+    }
+  }
+}
+
+///|
+/// Reads every element of a positional `Tuple` from `r` in declaration order.
+#graft.monomorph
+pub fn[T : Tuple] read_frame_tuple(
+  r : FrameReader,
+) -> T raise @compress.CompressError where All[T, CodecFrame] {
+  #inline match T {
+    () => ()
+    (H, ..Tail) => {
+      let h_val : H = read_frame_val(r)
+      let t_rest : Tail = read_frame_tuple[Tail](r)
+      @tuple.cons_head(h_val, t_rest)
+    }
+  }
+}
+
+///|
+/// Writes every field of an accessible `pub(all) struct` `T` (record or tuple
+/// struct) into `buf` via `FromStruct[T]` with zero runtime reflection.
+#graft.monomorph
+pub fn[T] write_frame_struct(
+  buf : FrameBuf,
+  value : T,
+) -> Unit where All[FromStruct[T], CodecFrame] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => write_frame_row[R](buf, @tuple.from_struct(value))
+    P : Tuple => write_frame_tuple[P](buf, @tuple.from_struct(value))
+    _ =>
+      @graft.compile_error!(
+        "write_frame_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Reads and reconstructs an accessible `pub(all) struct` `T` (record or tuple
+/// struct) from `r` via `FromStruct[T]`.
+#graft.monomorph
+pub fn[T] read_frame_struct(
+  r : FrameReader,
+) -> T raise @compress.CompressError where All[FromStruct[T], CodecFrame] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](read_frame_row[R](r))
+    P : Tuple => @tuple.to_struct[T](read_frame_tuple[P](r))
+    _ =>
+      @graft.compile_error!(
+        "read_frame_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Serializes and compresses a `NamedTuple` row with `codec` and `opts`.
+#graft.monomorph
+pub fn[R : NamedTuple, C : Codec] compress_row(
+  codec : C,
+  row : R,
+  opts : C::Options,
+) -> Bytes where All[R, CodecFrame] {
+  let buf = FrameBuf::new()
+  write_frame_row[R](buf, row)
+  let raw = buf.to_bytes()
+  codec.encode(raw[:], opts)
+}
+
+///|
+/// Decompresses and deserializes a `NamedTuple` row under ambient `OutputBudget`,
+/// rejecting trailing unread frame bytes.
+#graft.monomorph
+pub fn[R : NamedTuple, C : Codec] decompress_row(
+  codec : C,
+  data : BytesView,
+) using (
+  budget : OutputBudget,
+) -> R raise @compress.CompressError where All[R, CodecFrame] {
+  let raw = codec.decode(data, budget.max_output_bytes)
+  let r = FrameReader::new(raw)
+  let out = read_frame_row[R](r)
+  if r.remaining() != 0 {
+    raise @compress.CompressError::invalid_stream(
+      "typed frame: trailing unread bytes",
+    )
+  }
+  out
+}
+
+///|
+/// Orphan-free zero-boilerplate struct serialization and compression for any
+/// accessible `pub(all) struct` `T` whose fields all implement `CodecFrame`.
+#graft.monomorph
+pub fn[T, C : Codec] compress_struct(
+  codec : C,
+  value : T,
+  opts : C::Options,
+) -> Bytes where All[FromStruct[T], CodecFrame] {
+  let buf = FrameBuf::new()
+  write_frame_struct[T](buf, value)
+  let raw = buf.to_bytes()
+  codec.encode(raw[:], opts)
+}
+
+///|
+/// Orphan-free zero-boilerplate struct compression using `C::default_options`.
+#graft.monomorph
+pub fn[T, C : Codec] compress_struct_default(
+  codec : C,
+  value : T,
+) -> Bytes where All[FromStruct[T], CodecFrame] {
+  let opts = codec.default_options()
+  compress_struct[T, C](codec, value, opts)
+}
+
+///|
+/// Decompresses and reconstructs any accessible `pub(all) struct` `T` under
+/// ambient `OutputBudget`, rejecting trailing unread frame bytes.
+#graft.monomorph
+pub fn[T, C : Codec] decompress_struct(codec : C, data : BytesView) using (
+  budget : OutputBudget,
+) -> T raise @compress.CompressError where All[FromStruct[T], CodecFrame] {
+  let raw = codec.decode(data, budget.max_output_bytes)
+  let r = FrameReader::new(raw)
+  let out : T = read_frame_struct[T](r)
+  if r.remaining() != 0 {
+    raise @compress.CompressError::invalid_stream(
+      "typed frame: trailing unread bytes",
+    )
+  }
+  out
+}
+
+///|
+/// Structural patch type where every field of `T` is optional.
+pub type Patch[T] = @tuple.Map[FromStruct[T], Option[_]]
+
+///|
+#graft.monomorph
+fn[R : NamedTuple] apply_row_patch(
+  base : R,
+  patch : @tuple.Map[R, Option[_]],
+) -> R {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (bv, brest) = @tuple.split_head(base)
+      let (pv, prest) = @tuple.split_head(patch)
+      let next_v : V = match pv {
+        Some(v) => v
+        None => bv
+      }
+      @tuple.cons_named[K](next_v, apply_row_patch[Rest](brest, prest))
+    }
+  }
+}
+
+///|
+/// Applies a typed partial update `Patch[T]` to any accessible
+/// compression options struct (`ZstdOptions`, `GzipOptions`, `@lz4.FrameOptions`,
+/// or user-defined `pub(all) struct`s) with zero intermediate allocations.
+#graft.monomorph
+pub fn[T] patch_options(base : T, patch : Patch[T]) -> T {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      @tuple.to_struct[T](apply_row_patch[R](@tuple.from_struct(base), patch))
+    _ =>
+      @graft.compile_error!(
+        "patch_options requires an accessible record struct",
+      )
+  }
+}

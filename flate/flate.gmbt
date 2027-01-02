@@ -1,0 +1,75 @@
+///|
+const FlateAdapter = @cgen.deflate_adapter! { flate }
+
+///|
+fn map_inflate_error(
+  err : @core_flate.InflateError,
+) -> @compress.CompressError {
+  let @core_flate.InflateError(kind, msg) = err
+  match kind {
+    Truncated => @compress.CompressError::truncated(msg)
+    Corrupt => @compress.CompressError::invalid_stream(msg)
+    TrailingData => @compress.CompressError::trailing_data()
+    OutputLimitExceeded(limit~, observed~) =>
+      @compress.CompressError::output_limit_exceeded(
+        limit=clamp_u64_to_i32(limit),
+        observed=clamp_u64_to_i32(observed),
+      )
+    InvalidArgument => @compress.CompressError::invalid_argument(msg)
+    _ => @compress.CompressError::invalid_stream(msg)
+  }
+}
+
+///|
+/// Compresses `data` into a raw RFC 1951 DEFLATE stream.
+pub fn compress(
+  data : BytesView,
+  strategy~ : @compress.Strategy = .Standard(level=6),
+  dictionary? : BytesView,
+  fast_store~ : Bool = false,
+) -> Bytes {
+  @core_flate.deflate_all(
+    data,
+    strategy=map_strategy(strategy),
+    dictionary?,
+    fast_store~,
+  )
+}
+
+///|
+/// Returns a safe upper bound on the compressed byte length for `input_len`.
+pub fn compress_bound(
+  input_len : Int32,
+  strategy~ : @compress.Strategy = .Standard(level=6),
+) -> Int32 {
+  @core_flate.deflate_bound(input_len, strategy=map_strategy(strategy))
+}
+
+///|
+/// Decompresses a complete RFC 1951 DEFLATE stream, rejecting trailing data.
+pub fn decompress(
+  data : BytesView,
+  dictionary? : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  @core_flate.inflate_exact(data, dictionary?, max_output_bytes~) catch {
+    err => raise map_inflate_error(err)
+  }
+}
+
+///|
+/// Decompresses an RFC 1951 DEFLATE stream prefix and returns bytes consumed.
+pub fn decompress_prefix(
+  data : BytesView,
+  dictionary? : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> @compress.Decompressed raise @compress.CompressError {
+  let out = @core_flate.inflate_prefix(
+    data,
+    dictionary?,
+    max_output_bytes~,
+  ) catch {
+    err => raise map_inflate_error(err)
+  }
+  { data: out.data, consumed: out.consumed, }
+}

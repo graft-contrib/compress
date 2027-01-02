@@ -1,0 +1,13 @@
+import {
+  "moonbitlang/core/bench",
+} for "test"
+
+pkgtype(kind: "library")
+
+options(
+  "native-stub": [ "stub.c" ],
+  targets: {
+    "_gmbt_hw_native.mbt": [ "native" ],
+    "_gmbt_hw_fallback.mbt": [ "wasm", "wasm-gc", "js" ],
+  },
+)

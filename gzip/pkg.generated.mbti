@@ -1,0 +1,39 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/compress/gzip"
+
+import {
+  "graft-contrib/compress",
+}
+
+// Values
+pub fn compress(BytesView, strategy? : @compress.Strategy, fast_store? : Bool) -> Bytes
+
+pub fn decompress(BytesView, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn decompress_local(BytesView, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn decompress_multistream(BytesView, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn decompress_multistream_local(BytesView, max_output_bytes? : Int32) -> Bytes raise @compress.CompressError
+
+pub fn is_gzip(BytesView) -> Bool
+
+// Errors
+
+// Types and methods
+type Decoder
+pub fn Decoder::check_end(Self) -> @compress.Status raise @compress.CompressError
+pub fn Decoder::is_finished(Self) -> Bool
+pub fn Decoder::new() -> Self
+pub fn Decoder::reset(Self) -> Unit
+pub fn Decoder::step(Self, BytesView, MutArrayView[Byte]) -> @compress.StepResult raise @compress.CompressError
+
+type Encoder
+pub fn Encoder::is_finished(Self) -> Bool
+pub fn Encoder::new(level? : Int32, fast_store? : Bool) -> Self
+pub fn Encoder::reset(Self) -> Unit
+pub fn Encoder::step(Self, BytesView, MutArrayView[Byte], action? : @compress.Action) -> @compress.StepResult
+
+// Type aliases
+
+// Traits

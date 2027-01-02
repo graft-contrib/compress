@@ -1,0 +1,462 @@
+///|
+const HC_HASH_LOG : Int32 = 15
+
+///|
+const HC_HASH_SIZE : Int32 = 1 << 15
+
+///|
+const HC_CHAIN_SIZE : Int32 = 1 << 16
+
+///|
+const HC_CHAIN_MASK : Int32 = HC_CHAIN_SIZE - 1
+
+///|
+const HC_MIN_COMPRESS_SIZE : Int32 = 13
+
+///|
+fn hc_hash4(v : UInt32) -> Int32 {
+  ((v * LZ4_HASH_MULT) >> (32 - HC_HASH_LOG)).reinterpret_as_int()
+}
+
+///|
+fn hc_clamp_level(level : Int32) -> Int32 {
+  if level < LZ4HC_MIN_LEVEL {
+    LZ4HC_MIN_LEVEL
+  } else if level > LZ4HC_MAX_LEVEL { LZ4HC_MAX_LEVEL } else { level }
+}
+
+///|
+fn hc_max_attempts(level : Int32) -> Int32 {
+  match level {
+    3 => 8
+    4 => 16
+    5 => 32
+    6 => 64
+    7 => 128
+    8 => 256
+    9 => 512
+    10 => 64
+    11 => 256
+    _ => 1024
+  }
+}
+
+///|
+fn hc_count_match(
+  buf : BytesView,
+  p1 : Int32,
+  p2 : Int32,
+  match_limit : Int32,
+) -> Int32 {
+  let max_len = match_limit - p2
+  let mut i : Int32 = 4
+  while i + 4 <= max_len {
+    if lz4_read_le_u32_view(buf, p1 + i) != lz4_read_le_u32_view(buf, p2 + i) {
+      break
+    }
+    i += 4
+  }
+  while i < max_len && buf[p1 + i] == buf[p2 + i] {
+    i += 1
+  }
+  i
+}
+
+///|
+priv struct HcTable {
+  hash : FixedArray[Int32]
+  chain : FixedArray[UInt16]
+  mut next_to_update : Int32
+}
+
+///|
+fn HcTable::new() -> HcTable {
+  {
+    hash: FixedArray::make(HC_HASH_SIZE, -1),
+    chain: FixedArray::make(HC_CHAIN_SIZE, (0 : UInt16)),
+    next_to_update: 0,
+  }
+}
+
+///|
+fn HcTable::insert_up_to(
+  self : HcTable,
+  buf : BytesView,
+  target : Int32,
+) -> Unit {
+  let max_pos = buf.length() - LZ4_MIN_MATCH
+  let end = if target < max_pos { target } else { max_pos }
+  let mut pos = self.next_to_update
+  while pos <= end {
+    let h = hc_hash4(lz4_read_le_u32_view(buf, pos))
+    let prev = self.hash[h]
+    let delta = if prev >= 0 && pos - prev <= LZ4_MAX_DISTANCE {
+      pos - prev
+    } else {
+      0
+    }
+    self.chain[pos & HC_CHAIN_MASK] = delta.to_uint16()
+    self.hash[h] = pos
+    pos += 1
+  }
+  if end >= self.next_to_update {
+    self.next_to_update = end + 1
+  }
+}
+
+///|
+fn hc_pattern_period(pat : UInt32) -> Int32 {
+  if (pat & 0xFFU) * 0x01010101U == pat {
+    1
+  } else if (pat & 0xFFFFU) == pat >> 16 { 2 } else { 4 }
+}
+
+///|
+fn hc_count_pattern(
+  buf : BytesView,
+  start : Int32,
+  limit : Int32,
+  pat : UInt32,
+) -> Int32 {
+  let mut p = start
+  while p + 4 <= limit && lz4_read_le_u32_view(buf, p) == pat {
+    p += 4
+  }
+  let mut shift : Int32 = 0
+  while p < limit &&
+    shift < 32 &&
+    buf[p] == ((pat >> shift) & 0xFFU).reinterpret_as_int().to_byte() {
+    p += 1
+    shift += 8
+  }
+  p - start
+}
+
+///|
+fn hc_reverse_count_pattern(
+  buf : BytesView,
+  start : Int32,
+  low_limit : Int32,
+  pat : UInt32,
+  period : Int32,
+) -> Int32 {
+  let mut p = start
+  while p - 4 >= low_limit && lz4_read_le_u32_view(buf, p - 4) == pat {
+    p -= 4
+  }
+  let b0 = (pat & 0xFFU).reinterpret_as_int().to_byte()
+  if period == 1 {
+    while p > low_limit && buf[p - 1] == b0 {
+      p -= 1
+    }
+  } else if period == 2 {
+    let b1 = ((pat >> 8) & 0xFFU).reinterpret_as_int().to_byte()
+    while p - 2 >= low_limit && buf[p - 2] == b0 && buf[p - 1] == b1 {
+      p -= 2
+    }
+  }
+  start - p
+}
+
+///|
+fn HcTable::skip_pattern_run(
+  self : HcTable,
+  buf : BytesView,
+  cand : Int32,
+  ip : Int32,
+  low_limit : Int32,
+  match_limit : Int32,
+  max_possible : Int32,
+  ip_val : UInt32,
+  period : Int32,
+  src_pat_len : Int32,
+  best_len_in : Int32,
+  best_off_in : Int32,
+) -> #(best_len : Int32, best_off : Int32, next_cand : Int32, extra : Int32) {
+  let mut best_len = best_len_in
+  let mut best_off = best_off_in
+  let back = hc_reverse_count_pattern(buf, cand, low_limit, ip_val, period)
+  let run_start = cand - back
+  let fwd = 4 + hc_count_pattern(buf, cand + 4, match_limit, ip_val)
+  let run_end = cand + fwd
+  let run_len = run_end - run_start
+  let extra = 1 + (run_len >> 1)
+  if run_len >= src_pat_len {
+    let target = run_end - src_pat_len
+    if target < ip {
+      let aligned = run_start + (target - run_start) / period * period
+      let can_extend = best_len < src_pat_len ||
+        (aligned + src_pat_len < match_limit &&
+          ip + src_pat_len < match_limit &&
+          buf[aligned + src_pat_len] == buf[ip + src_pat_len])
+      if can_extend &&
+        aligned != cand &&
+        buf[aligned + best_len] == buf[ip + best_len] {
+        let ml = hc_count_match(buf, aligned, ip, match_limit)
+        if ml > best_len {
+          best_len = ml
+          best_off = ip - aligned
+          if best_len >= max_possible {
+            return #(best_len~, best_off~, next_cand = -1, extra~)
+          }
+        }
+      }
+    }
+  } else if run_start != cand &&
+    run_start < ip &&
+    buf[run_start + best_len] == buf[ip + best_len] {
+    let can_extend = best_len < src_pat_len ||
+      (run_start + src_pat_len < match_limit &&
+        ip + src_pat_len < match_limit &&
+        buf[run_start + src_pat_len] == buf[ip + src_pat_len])
+    if can_extend {
+      let ml = hc_count_match(buf, run_start, ip, match_limit)
+      if ml > best_len {
+        best_len = ml
+        best_off = ip - run_start
+        if best_len >= max_possible {
+          return #(best_len~, best_off~, next_cand = -1, extra~)
+        }
+      }
+    }
+  }
+  if run_start <= low_limit {
+    return #(best_len~, best_off~, next_cand = -1, extra~)
+  }
+  let jump_d = self.chain[run_start & HC_CHAIN_MASK].to_int()
+  if jump_d == 0 {
+    return #(best_len~, best_off~, next_cand = -1, extra~)
+  }
+  #(best_len~, best_off~, next_cand = run_start - jump_d, extra~)
+}
+
+///|
+fn HcTable::find_best_match(
+  self : HcTable,
+  buf : BytesView,
+  ip : Int32,
+  match_limit : Int32,
+  max_attempts : Int32,
+  min_len : Int32,
+) -> #(length : Int32, offset : Int32) {
+  let max_possible = match_limit - ip
+  if min_len > max_possible {
+    return #(length = 0, offset = 0)
+  }
+  self.insert_up_to(buf, ip)
+  let first_delta = self.chain[ip & HC_CHAIN_MASK].to_int()
+  if first_delta == 0 {
+    return #(length = 0, offset = 0)
+  }
+  let low_limit = if ip > LZ4_MAX_DISTANCE { ip - LZ4_MAX_DISTANCE } else { 0 }
+  let ip_val = lz4_read_le_u32_view(buf, ip)
+  let mut cand = ip - first_delta
+  let mut best_len = if min_len > LZ4_MIN_MATCH {
+    min_len - 1
+  } else {
+    LZ4_MIN_MATCH - 1
+  }
+  let mut best_off : Int32 = 0
+  let mut attempts : Int32 = 0
+  let mut repeat_ready = false
+  let mut src_pat_len : Int32 = 0
+  let mut period : Int32 = 4
+  while attempts < max_attempts && cand >= low_limit {
+    if buf[cand + best_len] == buf[ip + best_len] &&
+      lz4_read_le_u32_view(buf, cand) == ip_val {
+      let ml = hc_count_match(buf, cand, ip, match_limit)
+      if ml > best_len {
+        best_len = ml
+        best_off = ip - cand
+        if best_len >= max_possible {
+          break
+        }
+      }
+    }
+    let d = self.chain[cand & HC_CHAIN_MASK].to_int()
+    if d == 0 {
+      break
+    }
+    if d <= 4 && lz4_read_le_u32_view(buf, cand) == ip_val {
+      if !repeat_ready {
+        period = hc_pattern_period(ip_val)
+        src_pat_len = 4 + hc_count_pattern(buf, ip + 4, match_limit, ip_val)
+        repeat_ready = true
+      }
+      if d == period {
+        let #(
+          best_len = nb,
+          best_off = no,
+          next_cand~,
+          extra~,
+        ) = self.skip_pattern_run(
+          buf,
+          cand,
+          ip,
+          low_limit,
+          match_limit,
+          max_possible,
+          ip_val,
+          period,
+          src_pat_len,
+          best_len,
+          best_off,
+        )
+        best_len = nb
+        best_off = no
+        if next_cand < 0 {
+          break
+        }
+        cand = next_cand
+        attempts += extra
+        continue
+      }
+    }
+    cand -= d
+    attempts += 1
+  }
+  if best_len >= min_len {
+    #(length = best_len, offset = best_off)
+  } else {
+    #(length = 0, offset = 0)
+  }
+}
+
+///|
+fn compress_hc_hashchain(
+  buf : BytesView,
+  start : Int32,
+  level : Int32,
+) -> Bytes {
+  let total = buf.length()
+  let mflimit = total - LZ4_MFLIMIT
+  let match_limit = total - LZ4_LAST_LITERALS
+  let max_attempts = hc_max_attempts(level)
+  let hc = HcTable::new()
+  if start > 0 {
+    hc.insert_up_to(buf, start - 1)
+  }
+  given out : Array[Byte] = []
+  let mut ip = start
+  let mut anchor = start
+  while ip <= mflimit {
+    let #(length = ml1, offset = off1) = hc.find_best_match(
+      buf,
+      ip,
+      match_limit,
+      max_attempts,
+      LZ4_MIN_MATCH,
+    )
+    if ml1 < LZ4_MIN_MATCH {
+      ip += 1
+      continue
+    }
+    let mut s1 = ip
+    let mut m1 = ml1
+    let mut o1 = off1
+    while true {
+      if s1 + 1 <= mflimit {
+        let #(length = m2, offset = o2) = hc.find_best_match(
+          buf,
+          s1 + 1,
+          match_limit,
+          max_attempts,
+          m1 + 1,
+        )
+        if m2 > m1 {
+          s1 = s1 + 1
+          m1 = m2
+          o1 = o2
+          continue
+        }
+      }
+      if m1 >= 6 && s1 + m1 - 2 <= mflimit {
+        let s2 = s1 + m1 - 2
+        let #(length = m2, offset = o2) = hc.find_best_match(
+          buf,
+          s2,
+          match_limit,
+          max_attempts,
+          LZ4_MIN_MATCH,
+        )
+        if m2 >= LZ4_MIN_MATCH && s1 + m1 <= mflimit {
+          let #(length = m_end, ..) = hc.find_best_match(
+            buf,
+            s1 + m1,
+            match_limit,
+            max_attempts,
+            LZ4_MIN_MATCH,
+          )
+          if m2 > m_end + 2 {
+            lz4_emit_sequence(buf, anchor, s1 - anchor, o1, m1 - 2)
+            anchor = s2
+            s1 = s2
+            m1 = m2
+            o1 = o2
+            continue
+          }
+        }
+      }
+      lz4_emit_sequence(buf, anchor, s1 - anchor, o1, m1)
+      ip = s1 + m1
+      anchor = ip
+      break
+    }
+  }
+  lz4_emit_literals_only(buf, anchor, total - anchor)
+  Bytes::from_array(out)
+}
+
+///|
+fn compress_block_hc_with_dict(
+  dict : BytesView,
+  src : BytesView,
+  level : Int32,
+) -> Bytes {
+  let src_len = src.length()
+  if src_len == 0 {
+    return b""
+  }
+  if src_len < HC_MIN_COMPRESS_SIZE {
+    given out : Array[Byte] = []
+    lz4_emit_literals_only(src, 0, src_len)
+    return Bytes::from_array(out)
+  }
+  let eff_level = hc_clamp_level(level)
+  let raw_dict_len = dict.length()
+  let max_dict : Int32 = if LZ4_MAX_DISTANCE < 2147483647 - src_len {
+    LZ4_MAX_DISTANCE
+  } else {
+    2147483647 - src_len
+  }
+  let dict_len : Int32 = if raw_dict_len > max_dict {
+    max_dict
+  } else {
+    raw_dict_len
+  }
+  if dict_len == 0 {
+    if eff_level >= LZ4HC_OPT_MIN_LEVEL {
+      compress_hc_optimal(src, 0, eff_level)
+    } else {
+      compress_hc_hashchain(src, 0, eff_level)
+    }
+  } else {
+    let dict_start = raw_dict_len - dict_len
+    let combined = Bytes::makei(
+      dict_len + src_len,
+      fn(i) {
+        if i < dict_len {
+          dict[dict_start + i]
+        } else {
+          src[i - dict_len]
+        }
+      },
+    )
+    let buf = combined[:]
+    if eff_level >= LZ4HC_OPT_MIN_LEVEL {
+      compress_hc_optimal(buf, dict_len, eff_level)
+    } else {
+      compress_hc_hashchain(buf, dict_len, eff_level)
+    }
+  }
+}

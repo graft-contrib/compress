@@ -1,0 +1,119 @@
+///|
+impl ChecksumBytes for FixedArray[Byte] with byte_u32(self, idx) {
+  self[idx].to_uint()
+}
+
+///|
+fn hw_crc32_update_view(crc_init : UInt32, data : BytesView) -> UInt32 {
+  given _ctx : Crc32Tables = { slices: crc32_ieee_tables, }
+  crc32_update_slice8(crc_init, data, 0, data.length())
+}
+
+///|
+fn hw_crc32_update_fixed(
+  crc_init : UInt32,
+  data : FixedArray[Byte],
+  start : Int32,
+  len : Int32,
+) -> UInt32 {
+  given _ctx : Crc32Tables = { slices: crc32_ieee_tables, }
+  crc32_update_slice8(crc_init, data, start, len)
+}
+
+///|
+fn hw_crc32c_update_view(crc_init : UInt32, data : BytesView) -> UInt32 {
+  given _ctx : Crc32Tables = { slices: crc32c_tables, }
+  crc32_update_slice8(crc_init, data, 0, data.length())
+}
+
+///|
+fn hw_crc32c_update_fixed(
+  crc_init : UInt32,
+  data : FixedArray[Byte],
+  start : Int32,
+  len : Int32,
+) -> UInt32 {
+  given _ctx : Crc32Tables = { slices: crc32c_tables, }
+  crc32_update_slice8(crc_init, data, start, len)
+}
+
+///|
+fn hw_xxh3_accumulate_512_view(
+  acc : FixedArray[UInt64],
+  data : BytesView,
+  d_off : Int32,
+  secret : FixedArray[Byte],
+  s_off : Int32,
+) -> Unit {
+  for i in 0..<8 {
+    let data_val = read_le_u64_view(data, d_off + i * 8)
+    let data_key = data_val ^ xxh3_read_le_u64_fix(secret, s_off + i * 8)
+    acc[i ^ 1] += data_val
+    acc[i] += (data_key & 0xFFFFFFFFUL) * (data_key >> 32)
+  }
+}
+
+///|
+fn hw_xxh3_accumulate_512_fixed(
+  acc : FixedArray[UInt64],
+  data : FixedArray[Byte],
+  d_off : Int32,
+  secret : FixedArray[Byte],
+  s_off : Int32,
+) -> Unit {
+  for i in 0..<8 {
+    let data_val = read_le_u64_fixed(data, d_off + i * 8)
+    let data_key = data_val ^ xxh3_read_le_u64_fix(secret, s_off + i * 8)
+    acc[i ^ 1] += data_val
+    acc[i] += (data_key & 0xFFFFFFFFUL) * (data_key >> 32)
+  }
+}
+
+///|
+fn hw_xxh3_hash_long(data : BytesView, secret : FixedArray[Byte]) -> UInt64 {
+  let len = data.length()
+  let acc = xxh3_init_acc()
+  let block_len = XXH3_STRIPE_LEN * XXH3_NB_STRIPES_PER_BLOCK // 1024
+  let nb_blocks = (len - 1) / block_len
+  for n in 0..<nb_blocks {
+    let block_off = n * block_len
+    for s in 0..<XXH3_NB_STRIPES_PER_BLOCK {
+      hw_xxh3_accumulate_512_view(
+        acc,
+        data,
+        block_off + s * XXH3_STRIPE_LEN,
+        secret,
+        s * XXH3_SECRET_CONSUME_RATE,
+      )
+    }
+    xxh3_scramble_acc(acc, secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+  }
+  let nb_stripes = (len - 1 - block_len * nb_blocks) / XXH3_STRIPE_LEN
+  let last_block_off = nb_blocks * block_len
+  for s in 0..<nb_stripes {
+    hw_xxh3_accumulate_512_view(
+      acc,
+      data,
+      last_block_off + s * XXH3_STRIPE_LEN,
+      secret,
+      s * XXH3_SECRET_CONSUME_RATE,
+    )
+  }
+  hw_xxh3_accumulate_512_view(
+    acc,
+    data,
+    len - XXH3_STRIPE_LEN,
+    secret,
+    XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START,
+  )
+  let mut result = len.to_uint64() * XXH64_PRIME1
+  for i in 0..<4 {
+    result += xxh3_mix2accs(
+      acc,
+      i * 2,
+      secret,
+      XXH3_SECRET_MERGEACCS_START + i * 16,
+    )
+  }
+  xxh3_avalanche(result)
+}

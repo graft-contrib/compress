@@ -1,0 +1,57 @@
+///|
+const GzipAdapter = @cgen.deflate_adapter! { gzip }
+
+///|
+fn map_gzip_error(err : @core_gzip.GzipError) -> @compress.CompressError {
+  let @core_gzip.GzipError(kind, msg) = err
+  match kind {
+    Truncated => @compress.CompressError::truncated(msg)
+    InvalidHeader => @compress.CompressError::invalid_header(msg)
+    InvalidDeflate => @compress.CompressError::invalid_stream(msg)
+    ChecksumMismatch => @compress.CompressError::checksum_mismatch(msg)
+    LengthMismatch => @compress.CompressError::length_mismatch(msg)
+    OutputLimitExceeded(limit~, observed~) =>
+      @compress.CompressError::output_limit_exceeded(
+        limit=clamp_u64_to_i32(limit),
+        observed=clamp_u64_to_i32(observed),
+      )
+    InvalidArgument => @compress.CompressError::invalid_argument(msg)
+    _ => @compress.CompressError::invalid_stream(msg)
+  }
+}
+
+///|
+/// Returns `true` if `data` starts with the RFC 1952 gzip magic bytes (`1F 8B`).
+pub fn is_gzip(data : BytesView) -> Bool {
+  data.length() >= 2 && data[0] == b'\x1F' && data[1] == b'\x8B'
+}
+
+///|
+/// Compresses `data` into an RFC 1952 gzip stream.
+pub fn compress(
+  data : BytesView,
+  strategy~ : @compress.Strategy = .Standard(level=6),
+  fast_store~ : Bool = false,
+) -> Bytes {
+  @core_gzip.compress(data, strategy=map_strategy(strategy), fast_store~)
+}
+
+///|
+/// Decompresses an RFC 1952 gzip stream (including concatenated multi-member streams).
+pub fn decompress(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  @core_gzip.decompress(data, max_output_bytes~) catch {
+    err => raise map_gzip_error(err)
+  }
+}
+
+///|
+/// Decompresses one or more concatenated RFC 1952 gzip members.
+pub fn decompress_multistream(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  decompress(data, max_output_bytes~)
+}

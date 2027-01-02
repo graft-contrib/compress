@@ -1,0 +1,157 @@
+///|
+const GzipLeReaders = @cgen.le_io! {
+  read_u16: gz_read_le_u16, BytesView;
+  read_u32: gz_read_le_u32, BytesView;
+}
+
+///|
+fn parse_gzip_member_header(member_start : Int32) using (data : BytesView) -> #(
+  flags : Int32,
+  payload_off : Int32,
+) raise @compress.CompressError {
+  let n = data.length()
+  let mut pos = member_start
+  if n - pos < 18 {
+    raise @compress.CompressError::truncated("gzip: truncated member")
+  }
+  if data[pos] != b'\x1F' || data[pos + 1] != b'\x8B' {
+    raise @compress.CompressError::invalid_header("gzip: invalid magic bytes")
+  }
+  let cm = data[pos + 2].to_int()
+  if cm != 8 {
+    raise @compress.CompressError::invalid_header(
+      "gzip: unsupported compression method \{cm}",
+    )
+  }
+  let flags = data[pos + 3].to_int()
+  if (flags & 0xE0) != 0 {
+    raise @compress.CompressError::invalid_header("gzip: reserved FLG bits set")
+  }
+  pos += 10
+  if (flags & 0x04) != 0 {
+    if n - pos < 2 {
+      raise @compress.CompressError::truncated("gzip: truncated FEXTRA length")
+    }
+    let xlen = gz_read_le_u16(data, pos)
+    pos += 2
+    if xlen > n - pos {
+      raise @compress.CompressError::truncated("gzip: truncated FEXTRA field")
+    }
+    pos += xlen
+  }
+  if (flags & 0x08) != 0 {
+    let mut found = false
+    while pos < n {
+      let b = data[pos]
+      pos += 1
+      if b == b'\x00' {
+        found = true
+        break
+      }
+    }
+    if !found {
+      raise @compress.CompressError::truncated("gzip: unterminated FNAME")
+    }
+  }
+  if (flags & 0x10) != 0 {
+    let mut found = false
+    while pos < n {
+      let b = data[pos]
+      pos += 1
+      if b == b'\x00' {
+        found = true
+        break
+      }
+    }
+    if !found {
+      raise @compress.CompressError::truncated("gzip: unterminated FCOMMENT")
+    }
+  }
+  if (flags & 0x02) != 0 {
+    if n - pos < 2 {
+      raise @compress.CompressError::truncated("gzip: truncated FHCRC")
+    }
+    let expected_hcrc = gz_read_le_u16(data, pos).reinterpret_as_uint()
+    let actual_hcrc = @checksum.crc32_local(data[member_start:pos]) & 0xFFFFU
+    if expected_hcrc != actual_hcrc {
+      raise @compress.CompressError::checksum_mismatch(
+        "gzip FHCRC mismatch: expected \{expected_hcrc}, actual \{actual_hcrc}",
+      )
+    }
+    pos += 2
+  }
+  #(flags~, payload_off = pos)
+}
+
+///|
+fn read_gzip_trailer(pos : Int32) using (data : BytesView) -> #(
+  crc : UInt32,
+  isize : UInt32,
+) raise @compress.CompressError {
+  if data.length() - pos < 8 {
+    raise @compress.CompressError::truncated("gzip: truncated trailer")
+  }
+  #(crc = gz_read_le_u32(data, pos), isize = gz_read_le_u32(data, pos + 4))
+}
+
+///|
+/// Decompresses one or more concatenated RFC 1952 gzip members using only
+/// worker-local inflate and CRC-32 helpers with zero module-level `let` heap
+/// globals. Safe to call concurrently inside `braid` worker threads alongside
+/// `core/compress/gzip` on other threads.
+pub fn decompress_local(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  if max_output_bytes < 0 {
+    raise @compress.CompressError::invalid_argument(
+      "gzip: max_output_bytes must be non-negative",
+    )
+  }
+  let n = data.length()
+  if n == 0 {
+    raise @compress.CompressError::truncated("gzip: empty input")
+  }
+  given _src : BytesView = data
+  let all_out : Array[Byte] = []
+  let mut pos = 0
+  while pos < n {
+    let #(flags~, payload_off~) = parse_gzip_member_header(pos)
+    ignore(flags)
+    pos = payload_off
+    let rem_budget = max_output_bytes - all_out.length()
+    let (member_out, consumed) = @flate.decompress_local_with_consumed(
+      data[pos:],
+      max_output_bytes=rem_budget,
+    )
+    pos += consumed
+    let #(crc = expected_crc, isize = expected_isize) = read_gzip_trailer(pos)
+    pos += 8
+    let actual_crc = @checksum.crc32_local(member_out[:])
+    if actual_crc != expected_crc {
+      raise @compress.CompressError::checksum_mismatch(
+        "gzip CRC32 mismatch: expected \{expected_crc}, actual \{actual_crc}",
+      )
+    }
+    let actual_isize = member_out.length().reinterpret_as_uint()
+    if actual_isize != expected_isize {
+      raise @compress.CompressError::length_mismatch(
+        "gzip ISIZE mismatch: expected \{expected_isize}, actual \{actual_isize}",
+      )
+    }
+    for b in member_out {
+      all_out.push(b)
+    }
+  }
+  Bytes::from_array(all_out)
+}
+
+///|
+/// Decompresses one or more concatenated RFC 1952 gzip members using only
+/// worker-local helpers (alias of `decompress_local`).
+pub fn decompress_multistream_local(
+  data : BytesView,
+  max_output_bytes~ : Int32 = @compress.DEFAULT_MAX_OUTPUT_BYTES,
+) -> Bytes raise @compress.CompressError {
+  decompress_local(data, max_output_bytes~)
+}

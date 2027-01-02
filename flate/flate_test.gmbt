@@ -1,0 +1,224 @@
+///|
+test "flate roundtrip, dictionary, optimal, streaming sync-flush, and bomb guard" {
+  let src = b"hello world! ".repeat(512)
+  let c_std = @flate.compress(src[:])
+  assert_true(c_std.length() < src.length() / 10)
+  assert_eq(@flate.decompress(c_std[:]), src)
+
+  let c_opt = @flate.compress(src[:], strategy=@compress.Strategy::best())
+  assert_eq(@flate.decompress(c_opt[:]), src)
+
+  assert_eq(@flate.decompress(@flate.compress(b"" [:])[:]), b"")
+  assert_true(@flate.compress_bound(src.length()) >= c_std.length())
+
+  let mut caught_limit = false
+  let _ = @flate.decompress(c_std[:], max_output_bytes=16) catch {
+    OutputLimitExceeded(..) => {
+      caught_limit = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_limit)
+
+  let dict = b"shared preset dictionary header hello world! "
+  let c_dict = @flate.compress(src[:], dictionary=dict[:])
+  let with_tail : Array[Byte] = []
+  for b in c_dict {
+    with_tail.push(b)
+  }
+  with_tail.push(b'\xAA')
+  let pref = @flate.decompress_prefix(
+    Bytes::from_array(with_tail)[:],
+    dictionary=dict[:],
+  )
+  assert_eq(pref.data, src)
+  assert_eq(pref.consumed, c_dict.length())
+
+  let enc = @flate.Encoder::new(level=6)
+  let out_buf : Array[Byte] = []
+  let scratch = FixedArray::make(1024, b'\x00')
+  let part1 = b"first chunk repeated repeated repeated "
+  let part2 = b"second chunk repeated repeated repeated "
+  let mut p = 0
+  while p < part1.length() {
+    let r = enc.step(part1[p:], scratch.mut_view(), action=SyncFlush)
+    p += r.consumed
+    for i in 0..<r.produced {
+      out_buf.push(scratch[i])
+    }
+    if r.status is Done && p >= part1.length() {
+      break
+    }
+    if r.consumed == 0 && r.produced == 0 {
+      break
+    }
+  }
+  p = 0
+  while true {
+    let r = enc.step(part2[p:], scratch.mut_view(), action=Finish)
+    p += r.consumed
+    for i in 0..<r.produced {
+      out_buf.push(scratch[i])
+    }
+    if r.status is Done {
+      break
+    }
+  }
+  let stream = Bytes::from_array(out_buf)
+  let dec = @flate.Decoder::new()
+  let decoded : Array[Byte] = []
+  let mut dp = 0
+  while true {
+    let r = dec.step(stream[dp:], scratch.mut_view())
+    dp += r.consumed
+    for i in 0..<r.produced {
+      decoded.push(scratch[i])
+    }
+    if r.status is Done {
+      break
+    }
+  }
+  let expected : Array[Byte] = []
+  for b in part1 {
+    expected.push(b)
+  }
+  for b in part2 {
+    expected.push(b)
+  }
+  assert_eq(Bytes::from_array(decoded), Bytes::from_array(expected))
+
+  let mut seed = 0x0F1E2D3C4B5A6978UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(c_std.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @flate.decompress(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=8192,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+test "flate decompress_local matches core across levels 0..9, empty, RLE, and errors" {
+  let empty = @flate.compress(b"" [:])
+  assert_eq(@flate.decompress_local(empty[:]), b"")
+
+  let rle = b"A".repeat(4096) + b"BC".repeat(2048)
+  for lvl in 0..<=9 {
+    let c = @flate.compress(rle[:], strategy=Standard(level=lvl))
+    assert_eq(@flate.decompress_local(c[:]), rle)
+  }
+
+  let buf : Array[Byte] = Array::make(220000, b'\x00')
+  let mut s = 0x243F6A8885A308D3UL
+  for i in 0..<buf.length() {
+    if i % 96 < 64 {
+      buf[i] = b"local inflate zero-global verification payload 0123456789abcdef\n" [i %
+        64]
+    } else {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      buf[i] = (s >> 24).to_byte()
+    }
+  }
+  let big = Bytes::from_array(buf)
+  for lvl in [0, 1, 3, 6, 9] {
+    let c = @flate.compress(big[:], strategy=Standard(level=lvl))
+    assert_eq(@flate.decompress_local(c[:]), big)
+  }
+  let c_opt = @flate.compress(rle[:], strategy=@compress.Strategy::best())
+  assert_eq(@flate.decompress_local(c_opt[:]), rle)
+
+  let c_small = @flate.compress(b"hello local prefix world".repeat(16)[:])
+  let with_tail : Array[Byte] = Array::from_iter(c_small.iter())
+  with_tail.push(b'\xDE')
+  with_tail.push(b'\xAD')
+  with_tail.push(b'\xBE')
+  with_tail.push(b'\xEF')
+  let with_tail_bytes = Bytes::from_array(with_tail)
+  let (pref_out, consumed) = @flate.decompress_local_with_consumed(
+    with_tail_bytes[:],
+  )
+  assert_eq(pref_out, b"hello local prefix world".repeat(16))
+  assert_eq(consumed, c_small.length())
+
+  let mut saw_trailing = false
+  let _ = @flate.decompress_local(with_tail_bytes[:]) catch {
+    TrailingData => {
+      saw_trailing = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_trailing)
+
+  let mut saw_limit = false
+  let _ = @flate.decompress_local(c_small[:], max_output_bytes=16) catch {
+    OutputLimitExceeded(..) => {
+      saw_limit = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_limit)
+
+  let mut saw_trunc = false
+  let _ = @flate.decompress_local(c_small[:c_small.length() / 2]) catch {
+    Truncated(_) => {
+      saw_trunc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_trunc)
+
+  let mut saw_invalid = false
+  let _ = @flate.decompress_local(b"\x07" [:]) catch {
+    InvalidStream(_) => {
+      saw_invalid = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_invalid)
+
+  let mut saw_stored_bad = false
+  let _ = @flate.decompress_local(b"\x01\x01\x00\x00\x00\x41" [:]) catch {
+    InvalidStream(_) => {
+      saw_stored_bad = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_stored_bad)
+
+  let mut seed = 0x89ABCDEF01234567UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(c_small.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @flate.decompress_local(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=8192,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}

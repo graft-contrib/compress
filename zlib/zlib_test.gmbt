@@ -1,0 +1,170 @@
+///|
+test "zlib roundtrip, stored mode, dictionary, corruption, and bomb guard" {
+  let src = b"png scanline simulation ".repeat(400)
+  let c0 = @zlib.compress(src[:], strategy=Standard(level=0), fast_store=true)
+  assert_eq(@zlib.decompress(c0[:]), src)
+
+  let c6 = @zlib.compress(src[:], strategy=Standard(level=6))
+  assert_true(c6.length() < src.length() / 10)
+  assert_eq(@zlib.decompress(c6[:]), src)
+
+  let bad = Array::from_iter(c6.iter())
+  bad[bad.length() - 1] = bad[bad.length() - 1] ^ b'\xFF'
+  let mut bad_crc = false
+  let _ = @zlib.decompress(Bytes::from_array(bad)[:]) catch {
+    ChecksumMismatch(_) => {
+      bad_crc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_crc)
+
+  let mut bombed = false
+  let _ = @zlib.decompress(c6[:], max_output_bytes=32) catch {
+    OutputLimitExceeded(..) => {
+      bombed = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bombed)
+
+  let mut seed = 0xA1B2C3D4E5F60718UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(c6.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @zlib.decompress(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=16384,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+test "zlib decompress_local roundtrips levels 0..9, large payload, and error cases" {
+  let empty_z = @zlib.compress(b"" [:])
+  assert_eq(@zlib.decompress_local(empty_z[:]), b"")
+
+  let src = b"png scanline local inflate ".repeat(500)
+  for lvl in 0..<=9 {
+    let cz = @zlib.compress(src[:], strategy=Standard(level=lvl))
+    assert_eq(@zlib.decompress_local(cz[:]), src)
+  }
+  let c0 = @zlib.compress(src[:], strategy=Standard(level=0), fast_store=true)
+  assert_eq(@zlib.decompress_local(c0[:]), src)
+
+  let buf : Array[Byte] = Array::make(220000, b'\x00')
+  let mut s = 0x9E3779B97F4A7C15UL
+  for i in 0..<buf.length() {
+    if i % 80 < 56 {
+      buf[i] = b"zlib local worker decode stress sample payload abcdefgh\n" [i %
+        56]
+    } else {
+      s = s ^ (s << 13)
+      s = s ^ (s >> 7)
+      s = s ^ (s << 17)
+      buf[i] = (s >> 24).to_byte()
+    }
+  }
+  let big = Bytes::from_array(buf)
+  let cbig = @zlib.compress(big[:], strategy=Standard(level=6))
+  assert_eq(@zlib.decompress_local(cbig[:]), big)
+
+  let bad = Array::from_iter(c0.iter())
+  bad[bad.length() - 1] = bad[bad.length() - 1] ^ b'\xFF'
+  let mut bad_crc = false
+  let _ = @zlib.decompress_local(Bytes::from_array(bad)[:]) catch {
+    ChecksumMismatch(_) => {
+      bad_crc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bad_crc)
+
+  let trail = Array::from_iter(c0.iter())
+  trail.push(b'\x00')
+  let mut saw_trail = false
+  let _ = @zlib.decompress_local(Bytes::from_array(trail)[:]) catch {
+    TrailingData => {
+      saw_trail = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_trail)
+
+  let mut saw_trunc = false
+  let _ = @zlib.decompress_local(c0[:c0.length() - 2]) catch {
+    Truncated(_) => {
+      saw_trunc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_trunc)
+
+  let mut saw_dict = false
+  let _ = @zlib.decompress_local(
+    b"\x78\xBB\x00\x00\x00\x00\x00\x00" [:],
+  ) catch {
+    DictionaryRequired => {
+      saw_dict = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_dict)
+
+  let mut saw_limit = false
+  let _ = @zlib.decompress_local(cbig[:], max_output_bytes=64) catch {
+    OutputLimitExceeded(..) => {
+      saw_limit = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_limit)
+
+  let mut saw_fcheck = false
+  let _ = @zlib.decompress_local(
+    b"\x78\x00\x00\x00\x00\x00\x00\x00" [:],
+  ) catch {
+    InvalidHeader(_) => {
+      saw_fcheck = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_fcheck)
+
+  let c6 = @zlib.compress(src[:], strategy=Standard(level=6))
+  let mut seed = 0x0123456789ABCDEFUL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(c6.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @zlib.decompress_local(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=16384,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}

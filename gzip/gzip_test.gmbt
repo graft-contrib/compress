@@ -1,0 +1,193 @@
+///|
+test "gzip roundtrip, multi-member, corruption, bomb guard, and fuzz" {
+  let src = b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>".repeat(
+    64,
+  )
+  let gz = @gzip.compress(src[:])
+  assert_true(@gzip.is_gzip(gz[:]))
+  assert_true(!@gzip.is_gzip(b"PK\x03\x04" [:]))
+  assert_eq(@gzip.decompress(gz[:]), src)
+  assert_eq(@gzip.decompress(@gzip.compress(b"" [:])[:]), b"")
+
+  let m1 = @gzip.compress(b"member one " [:])
+  let m2 = @gzip.compress(b"member two!" [:])
+  let concat : Array[Byte] = []
+  for b in m1 {
+    concat.push(b)
+  }
+  for b in m2 {
+    concat.push(b)
+  }
+  assert_eq(
+    @gzip.decompress_multistream(Bytes::from_array(concat)[:]),
+    b"member one member two!",
+  )
+
+  let bad_crc = Array::from_iter(gz.iter())
+  bad_crc[bad_crc.length() - 6] = bad_crc[bad_crc.length() - 6] ^ b'\x01'
+  let mut caught_crc = false
+  let _ = @gzip.decompress(Bytes::from_array(bad_crc)[:]) catch {
+    ChecksumMismatch(_) => {
+      caught_crc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_crc)
+
+  let bad_len = Array::from_iter(gz.iter())
+  bad_len[bad_len.length() - 1] = bad_len[bad_len.length() - 1] ^ b'\x01'
+  let mut caught_len = false
+  let _ = @gzip.decompress(Bytes::from_array(bad_len)[:]) catch {
+    LengthMismatch(_) => {
+      caught_len = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(caught_len)
+
+  let mut bombed = false
+  let _ = @gzip.decompress(gz[:], max_output_bytes=32) catch {
+    OutputLimitExceeded(..) => {
+      bombed = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bombed)
+
+  let mut seed = 0x123456789ABCDEF0UL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(gz.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    let view = Bytes::from_array(buf)[:max_len]
+    try {
+      let _ = @gzip.decompress(view, max_output_bytes=8192)
+    } catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+test "gzip decompress_local supports FEXTRA/FNAME/FCOMMENT/FHCRC, multistream, errors, and 10k fuzz" {
+  let src = b"<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0L10 10'/></svg>".repeat(
+    40,
+  )
+  let base = @gzip.compress(src[:])
+  assert_eq(@gzip.decompress_local(base[:]), src)
+  assert_eq(@gzip.decompress_local(@gzip.compress(b"" [:])[:]), b"")
+
+  let raw_deflate = base[10:base.length() - 8]
+  let trailer = base[base.length() - 8:]
+  let hdr : Array[Byte] = [
+    0x1F,
+    0x8B,
+    0x08,
+    0x1E,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x03,
+    0x03,
+    0x00,
+    0x41,
+    0x42,
+    0x43,
+    0x74,
+    0x65,
+    0x73,
+    0x74,
+    0x00,
+    0x63,
+    0x6D,
+    0x74,
+    0x00,
+  ]
+  let hcrc = @checksum.crc32_local(Bytes::from_array(hdr)[:]) & 0xFFFFU
+  hdr.push((hcrc & 0xFFU).reinterpret_as_int().to_byte())
+  hdr.push(((hcrc >> 8) & 0xFFU).reinterpret_as_int().to_byte())
+  for b in raw_deflate {
+    hdr.push(b)
+  }
+  for b in trailer {
+    hdr.push(b)
+  }
+  let full_member = Bytes::from_array(hdr)
+  assert_eq(@gzip.decompress_local(full_member[:]), src)
+
+  let bad_hcrc = Array::from_iter(full_member.iter())
+  bad_hcrc[24] = bad_hcrc[24] ^ b'\xFF'
+  let mut saw_hcrc = false
+  let _ = @gzip.decompress_local(Bytes::from_array(bad_hcrc)[:]) catch {
+    ChecksumMismatch(_) => {
+      saw_hcrc = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_hcrc)
+
+  let m1 = @gzip.compress(b"part one " [:])
+  let m2 = @gzip.compress(b"part two!" [:])
+  let cat : Array[Byte] = []
+  for b in m1 {
+    cat.push(b)
+  }
+  for b in m2 {
+    cat.push(b)
+  }
+  assert_eq(
+    @gzip.decompress_multistream_local(Bytes::from_array(cat)[:]),
+    b"part one part two!",
+  )
+
+  let bad_flg = Array::from_iter(base.iter())
+  bad_flg[3] = 0x20
+  let mut saw_hdr = false
+  let _ = @gzip.decompress_local(Bytes::from_array(bad_flg)[:]) catch {
+    InvalidHeader(_) => {
+      saw_hdr = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(saw_hdr)
+
+  let mut bombed = false
+  let _ = @gzip.decompress_local(base[:], max_output_bytes=32) catch {
+    OutputLimitExceeded(..) => {
+      bombed = true
+      b""
+    }
+    _ => b""
+  }
+  assert_true(bombed)
+
+  let mut seed = 0xCAFEBABE13579BDFUL
+  for iter in 0..<10000 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    let buf = Array::from_iter(full_member.iter())
+    let idx = (seed % buf.length().to_uint64()).to_int()
+    buf[idx] = (seed >> 24).to_byte()
+    let max_len = if iter % 3 == 0 { buf.length() / 2 } else { buf.length() }
+    try {
+      let _ = @gzip.decompress_local(
+        Bytes::from_array(buf)[:max_len],
+        max_output_bytes=8192,
+      )
+    } catch {
+      _ => ()
+    }
+  }
+}

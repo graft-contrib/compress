@@ -1,0 +1,139 @@
+///|
+const ADLER_MOD : UInt32 = 65521U
+
+///|
+/// Largest `n` such that `255 * n * (n + 1) / 2 + (n + 1) * (65521 - 1) <= 2^32 - 1`.
+const ADLER_NMAX : Int32 = 5552
+
+///|
+#graft.monomorph
+fn[B : ChecksumBytes] adler32_update_buf(
+  init_s1 : UInt32,
+  init_s2 : UInt32,
+  data : B,
+  start : Int32,
+  len : Int32,
+) -> #(s1 : UInt32, s2 : UInt32) {
+  if len <= 0 {
+    return #(s1 = init_s1, s2 = init_s2)
+  }
+  let mut s1 = init_s1
+  let mut s2 = init_s2
+  let mut pos = start
+  let total_end = start + len
+  while pos < total_end {
+    let rem = total_end - pos
+    let n = if rem < ADLER_NMAX { rem } else { ADLER_NMAX }
+    let end = pos + n
+    while pos + 8 <= end {
+      s1 += ChecksumBytes::byte_u32(data, pos)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 1)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 2)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 3)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 4)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 5)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 6)
+      s2 += s1
+      s1 += ChecksumBytes::byte_u32(data, pos + 7)
+      s2 += s1
+      pos += 8
+    }
+    while pos < end {
+      s1 += ChecksumBytes::byte_u32(data, pos)
+      s2 += s1
+      pos += 1
+    }
+    s1 = s1 % ADLER_MOD
+    s2 = s2 % ADLER_MOD
+  }
+  #(s1~, s2~)
+}
+
+///|
+/// Computes the RFC 1950 Adler-32 checksum of `data`.
+pub fn adler32(data : BytesView) -> UInt32 {
+  let #(s1~, s2~) = adler32_update_buf(1U, 0U, data, 0, data.length())
+  (s2 << 16) | s1
+}
+
+///|
+/// Combines two Adler-32 checksums where `len2` is the byte length of the second buffer.
+pub fn adler32_combine(
+  adler1 : UInt32,
+  adler2 : UInt32,
+  len2 : Int64,
+) -> UInt32 {
+  if len2 < 0L {
+    return adler1
+  }
+  let base = ADLER_MOD.to_uint64()
+  let rem = (len2.reinterpret_as_uint64() % base).to_uint()
+  let mut sum1 = adler1 & 0xFFFFU
+  let mut sum2 = (rem.to_uint64() * sum1.to_uint64() % base).to_uint()
+  sum1 = sum1 + (adler2 & 0xFFFFU) + ADLER_MOD - 1U
+  sum2 = sum2 + ((adler1 >> 16) & 0xFFFFU) + ((adler2 >> 16) & 0xFFFFU) +
+    ADLER_MOD -
+    rem
+  if sum1 >= ADLER_MOD {
+    sum1 -= ADLER_MOD
+  }
+  if sum1 >= ADLER_MOD {
+    sum1 -= ADLER_MOD
+  }
+  if sum2 >= ADLER_MOD * 2U {
+    sum2 -= ADLER_MOD * 2U
+  }
+  if sum2 >= ADLER_MOD {
+    sum2 -= ADLER_MOD
+  }
+  (sum2 << 16) | sum1
+}
+
+///|
+/// Streaming RFC 1950 Adler-32 hasher.
+#derive(Eq, Debug)
+struct Adler32 {
+  mut s1 : UInt32
+  mut s2 : UInt32
+}
+
+///|
+pub fn Adler32::new() -> Adler32 {
+  { s1: 1U, s2: 0U, }
+}
+
+///|
+pub fn Adler32::update(self : Adler32, data : BytesView) -> Unit {
+  let #(s1~, s2~) = adler32_update_buf(self.s1, self.s2, data, 0, data.length())
+  self.s1 = s1
+  self.s2 = s2
+}
+
+///|
+pub fn Adler32::update_array(
+  self : Adler32,
+  data : Array[Byte],
+  start : Int32,
+  len : Int32,
+) -> Unit {
+  let #(s1~, s2~) = adler32_update_buf(self.s1, self.s2, data, start, len)
+  self.s1 = s1
+  self.s2 = s2
+}
+
+///|
+pub fn Adler32::value(self : Adler32) -> UInt32 {
+  (self.s2 << 16) | self.s1
+}
+
+///|
+pub fn Adler32::reset(self : Adler32) -> Unit {
+  self.s1 = 1U
+  self.s2 = 0U
+}

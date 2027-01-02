@@ -1,0 +1,347 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct BlackboxRecord {
+  id : Int32
+  service : String
+  ok : Bool
+  samples : Array[Int64]
+  note : String?
+  payload : Bytes
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct BlackboxTuple(Int32, String, Bool, Bytes)
+
+///|
+fn make_bb_bytes(len : Int32) -> Bytes {
+  let out : Array[Byte] = Array::make(len, b'\x00')
+  for i in 0..<len {
+    out[i] = ((i * 13 + (i / 11)) & 0xFF).to_byte()
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "typed blackbox: encode_envelope without @checksum import, roundtrip_verified, and OutputBudget" {
+  given budget : @typed.OutputBudget = @typed.OutputBudget::default()
+  let sample = make_bb_bytes(2048)
+  let expected_crc = @typed.crc32_bytes(sample[:])
+
+  let flate_env = @typed.encode_envelope(
+    @typed.FlateCodec::{ },
+    sample[:],
+    { strategy: @compress.Strategy::default(), fast_store: false, },
+  )
+  assert_eq(flate_env.codec, "flate")
+  assert_true(flate_env.header.block_type <= 2)
+  assert_eq(flate_env.crc32, expected_crc)
+  assert_eq(
+    @typed.decompress_with(@typed.FlateCodec::{ }, flate_env.payload[:]),
+    sample,
+  )
+
+  let lz4_opts = @typed.lz4_options[18, 6](
+    block_checksum=true,
+    content_checksum=true,
+  )
+  let lz4_env = @typed.encode_envelope(
+    @typed.Lz4Codec::{ },
+    sample[:],
+    lz4_opts,
+  )
+  assert_eq(lz4_env.codec, "lz4")
+  assert_eq(lz4_env.header.block_max_bytes, 262144)
+  assert_true(lz4_env.header.block_checksum)
+  assert_true(lz4_env.header.content_checksum)
+  assert_eq(lz4_env.header.content_size, Some(2048UL))
+  assert_eq(lz4_env.crc32, expected_crc)
+  assert_eq(
+    @typed.decompress_with(@typed.Lz4Codec::{ }, lz4_env.payload[:]),
+    sample,
+  )
+
+  let zstd_opts = @typed.zstd_options[3](content_checksum=true)
+  let zstd_env = @typed.encode_envelope(
+    @typed.ZstdCodec::{ },
+    sample[:],
+    zstd_opts,
+  )
+  assert_eq(zstd_env.codec, "zstd")
+  assert_true(zstd_env.header.content_checksum)
+  assert_eq(zstd_env.crc32, expected_crc)
+  assert_eq(
+    @typed.decompress_with(@typed.ZstdCodec::{ }, zstd_env.payload[:]),
+    sample,
+  )
+
+  let zlib_rt = @typed.roundtrip_verified(@typed.ZlibCodec::{ }, sample[:])
+  assert_eq(zlib_rt.header.comp_method, 8)
+  assert_eq(zlib_rt.header.window_bits, 15)
+  assert_eq(zlib_rt.restored, sample)
+
+  let gzip_rt = @typed.roundtrip_verified(@typed.GzipCodec::{ }, sample[:])
+  assert_eq(gzip_rt.header.comp_method, 8)
+  assert_eq(gzip_rt.restored, sample)
+
+  let tight_failed = {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(32)
+    try {
+      ignore(@typed.decompress_with(@typed.ZstdCodec::{ }, zstd_env.payload[:]))
+      false
+    } catch {
+      OutputLimitExceeded(..) => true
+      _ => false
+    }
+  }
+  assert_true(tight_failed)
+}
+
+///|
+test "typed blackbox: positional & named pipelines and small-payload OutputBudget" {
+  given budget : @typed.OutputBudget = @typed.OutputBudget::default()
+  let sample = make_bb_bytes(1024)
+
+  let pipe2 = (@typed.Lz4Codec::{ }, @typed.ZstdCodec::{ })
+  assert_eq(@typed.stage_count[(@typed.Lz4Codec, @typed.ZstdCodec)](), 2)
+  let default_opts = @typed.default_pipeline_options(pipe2)
+  let wire2 = @typed.encode_pipeline_with(pipe2, default_opts, sample[:])
+  assert_eq(@typed.decode_pipeline(pipe2, wire2[:]), sample)
+  let (restored2, hdrs2) = @typed.decode_pipeline_with_headers(pipe2, wire2[:])
+  assert_eq(restored2, sample)
+  assert_eq(hdrs2.0.block_max_bytes, 262144)
+  assert_eq(hdrs2.1.content_checksum, false)
+
+  let named = #(inner = @typed.ZlibCodec::{ }, outer = @typed.Lz4Codec::{ })
+  assert_eq(
+    @typed.stage_count[#(inner : @typed.ZlibCodec, outer : @typed.Lz4Codec)](),
+    2,
+  )
+  let wire_n = @typed.encode_named_pipeline(named, sample[:])
+  let (restored_n, hdrs_n) = @typed.decode_named_pipeline_with_headers(
+    named,
+    wire_n[:],
+  )
+  assert_eq(restored_n, sample)
+  assert_eq(hdrs_n.inner.comp_method, 8)
+  assert_eq(hdrs_n.outer.block_max_bytes, 262144)
+
+  // Non-empty pipeline must NOT falsely reject when outer compressed framing
+  // exceeds OutputBudget while decoded stage outputs fit within OutputBudget.
+  let tiny = b"0123456789"
+  let single_gz = (@typed.GzipCodec::{ },)
+  let gz_wire = @typed.encode_pipeline(single_gz, tiny[:])
+  assert_true(gz_wire.length() > 16)
+  {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(16)
+    assert_eq(@typed.decode_pipeline(single_gz, gz_wire[:]), tiny)
+    let (plain_gz, hdr_gz) = @typed.decode_pipeline_with_headers(
+      single_gz,
+      gz_wire[:],
+    )
+    assert_eq(plain_gz, tiny)
+    assert_eq(hdr_gz.0.comp_method, 8)
+  }
+
+  let two_stage = (@typed.FlateCodec::{ }, @typed.ZstdCodec::{ })
+  let two_wire = @typed.encode_pipeline(two_stage, tiny[:])
+  assert_true(two_wire.length() > 20)
+  {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(20)
+    assert_eq(@typed.decode_pipeline(two_stage, two_wire[:]), tiny)
+    let (plain2, hdr2) = @typed.decode_pipeline_with_headers(
+      two_stage,
+      two_wire[:],
+    )
+    assert_eq(plain2, tiny)
+    assert_true(hdr2.0.block_type <= 2)
+    assert_eq(hdr2.1.content_checksum, false)
+  }
+
+  let two_named = #(
+    inner = @typed.FlateCodec::{ },
+    outer = @typed.ZstdCodec::{ },
+  )
+  let two_named_wire = @typed.encode_named_pipeline(two_named, tiny[:])
+  assert_true(two_named_wire.length() > 20)
+  {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(20)
+    let (plain_nm, hdr_nm) = @typed.decode_named_pipeline_with_headers(
+      two_named,
+      two_named_wire[:],
+    )
+    assert_eq(plain_nm, tiny)
+    assert_true(hdr_nm.inner.block_type <= 2)
+    assert_eq(hdr_nm.outer.content_checksum, false)
+  }
+
+  // Empty identity pipeline DOES enforce OutputBudget on its output.
+  let empty_rejected = {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(8)
+    try {
+      ignore(@typed.decode_pipeline((), b"0123456789" [:]))
+      false
+    } catch {
+      OutputLimitExceeded(..) => true
+      _ => false
+    }
+  }
+  assert_true(empty_rejected)
+
+  let empty_named_rejected = {
+    given budget : @typed.OutputBudget = @typed.OutputBudget::new(8)
+    try {
+      ignore(@typed.decode_named_pipeline_with_headers(#(), b"0123456789" [:]))
+      false
+    } catch {
+      OutputLimitExceeded(..) => true
+      _ => false
+    }
+  }
+  assert_true(empty_named_rejected)
+}
+
+///|
+test "typed blackbox: block_config, options, patch_options, struct (record & tuple) and row codecs" {
+  given budget : @typed.OutputBudget = @typed.OutputBudget::default()
+
+  let cfg = @typed.block_config[16, 9]()
+  assert_eq(cfg.block_bits, 16)
+  assert_eq(cfg.block_bytes, 65536)
+  assert_eq(cfg.level, 9)
+  assert_eq(@typed.lz4_block_max_size[16](), @lz4.BlockMaxSize::Max64KB)
+  assert_eq(@typed.lz4_block_max_size[22](), @lz4.BlockMaxSize::Max4MB)
+
+  let base_zstd = @typed.zstd_options[3](content_checksum=true)
+  let patched_zstd = @typed.patch_options(
+    base_zstd,
+    #(level = Some(6), content_checksum = None),
+  )
+  assert_eq(patched_zstd.level, 6)
+  assert_true(patched_zstd.content_checksum)
+
+  let rec : BlackboxRecord = {
+    id: 7,
+    service: "typed-blackbox",
+    ok: true,
+    samples: [1L, -2L, 300000L],
+    note: Some("cross-package"),
+    payload: b"\xCA\xFE\xBA\xBE",
+  }
+  let c_rec = @typed.compress_struct(@typed.ZstdCodec::{ }, rec, patched_zstd)
+  let d_rec : BlackboxRecord = @typed.decompress_struct(
+    @typed.ZstdCodec::{ },
+    c_rec[:],
+  )
+  assert_eq(d_rec, rec)
+
+  let tup = BlackboxTuple(99, "tuple-struct", false, b"\x01\x02\x03")
+  let c_tup = @typed.compress_struct_default(@typed.Lz4Codec::{ }, tup)
+  let d_tup : BlackboxTuple = @typed.decompress_struct(
+    @typed.Lz4Codec::{ },
+    c_tup[:],
+  )
+  assert_eq(d_tup, tup)
+
+  let row = #(seq = 12U, label = "row-blackbox", raw = b"payload")
+  let c_row = @typed.compress_row(
+    @typed.GzipCodec::{ },
+    row,
+    @typed.GzipOptions::{
+      strategy: @compress.Strategy::default(),
+      fast_store: false,
+    },
+  )
+  let d_row : #(
+    seq : UInt32,
+    label : String,
+    raw : Bytes,
+  ) = @typed.decompress_row(@typed.GzipCodec::{ }, c_row[:])
+  assert_eq(d_row.seq, 12U)
+  assert_eq(d_row.label, "row-blackbox")
+  assert_eq(d_row.raw, b"payload")
+}
+
+///|
+test "typed blackbox: inspect_header validation for Zstd, Lz4, and Gzip" {
+  // Zstd large Window_Descriptor exponent >= 21 must not overflow Int32 or wrap shift
+  let zstd_exp21 = b"\x28\xB5\x2F\xFD\x00\xA8" // fhd=0x00, wd=(21<<3)=0xA8 -> 1L<<31
+  let h21 = @typed.inspect_with(@typed.ZstdCodec::{ }, zstd_exp21[:])
+  assert_eq(h21.window_bytes, 2147483647)
+
+  let zstd_exp22 = b"\x28\xB5\x2F\xFD\x00\xB0" // fhd=0x00, wd=(22<<3)=0xB0 -> 1L<<32
+  let h22 = @typed.inspect_with(@typed.ZstdCodec::{ }, zstd_exp22[:])
+  assert_eq(h22.window_bytes, 2147483647)
+
+  // Zstd single_segment with 64-bit FCS > Int32::max must clamp window_bytes instead of truncating
+  let zstd_big_fcs = b"\x28\xB5\x2F\xFD\xE0\x00\x00\x00\x00\x01\x00\x00\x00" // fhd=0xE0 (fcs_flag=3, single_segment=1), fcs=1<<32
+  let h_fcs = @typed.inspect_with(@typed.ZstdCodec::{ }, zstd_big_fcs[:])
+  assert_eq(h_fcs.content_size, Some(4294967296UL))
+  assert_eq(h_fcs.window_bytes, 2147483647)
+
+  // Lz4 reserved FLG bit 0x02 rejected
+  let lz4_bad_flg = b"\x04\x22\x4D\x18\x62\x50\x00"
+  let bad_flg = try {
+    ignore(@typed.inspect_with(@typed.Lz4Codec::{ }, lz4_bad_flg[:]))
+    false
+  } catch {
+    InvalidHeader(_) => true
+    _ => false
+  }
+  assert_true(bad_flg)
+
+  // Lz4 reserved BD bits 0x8F rejected
+  let lz4_bad_bd = b"\x04\x22\x4D\x18\x60\x51\x00"
+  let bad_bd = try {
+    ignore(@typed.inspect_with(@typed.Lz4Codec::{ }, lz4_bad_bd[:]))
+    false
+  } catch {
+    InvalidHeader(_) => true
+    _ => false
+  }
+  assert_true(bad_bd)
+
+  // Lz4 bad header checksum HC rejected
+  let lz4_bad_hc = b"\x04\x22\x4D\x18\x60\x50\x00"
+  let bad_hc = try {
+    ignore(@typed.inspect_with(@typed.Lz4Codec::{ }, lz4_bad_hc[:]))
+    false
+  } catch {
+    ChecksumMismatch(_) => true
+    _ => false
+  }
+  assert_true(bad_hc)
+
+  // Lz4 DictID flag truncated before 4-byte DictID + HC rejected
+  let lz4_trunc_dict = b"\x04\x22\x4D\x18\x61\x50\x01\x02\x03"
+  let trunc_dict = try {
+    ignore(@typed.inspect_with(@typed.Lz4Codec::{ }, lz4_trunc_dict[:]))
+    false
+  } catch {
+    Truncated(_) => true
+    _ => false
+  }
+  assert_true(trunc_dict)
+
+  // Gzip non-deflate comp_method rejected
+  let gz_bad_cm = b"\x1F\x8B\x09\x00\x00\x00\x00\x00\x00\x03"
+  let bad_cm = try {
+    ignore(@typed.inspect_with(@typed.GzipCodec::{ }, gz_bad_cm[:]))
+    false
+  } catch {
+    InvalidHeader(_) => true
+    _ => false
+  }
+  assert_true(bad_cm)
+
+  // Gzip reserved FLG bits 0xE0 rejected
+  let gz_bad_flg = b"\x1F\x8B\x08\x20\x00\x00\x00\x00\x00\x03"
+  let bad_gz_flg = try {
+    ignore(@typed.inspect_with(@typed.GzipCodec::{ }, gz_bad_flg[:]))
+    false
+  } catch {
+    InvalidHeader(_) => true
+    _ => false
+  }
+  assert_true(bad_gz_flg)
+}
